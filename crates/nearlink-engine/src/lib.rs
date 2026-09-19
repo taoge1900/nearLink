@@ -49,11 +49,15 @@ pub mod builtin;
 pub mod candidates;
 pub mod crypto;
 pub mod link;
+pub mod punch;
 pub mod registry;
+pub mod stun;
 
 pub use builtin::{builtin_plugins, RouteProbePlugin, UdpPunchPlugin};
 pub use nearlink_plugin_abi::{NetworkEnvironment, PluginId, PluginKind};
 pub use nearlink_protocol::{Message, SessionId};
+pub use punch::{EndpointSet, Exchange, ExchangeError, PunchAttempt, PunchError, Punched};
+pub use stun::{Mapping, StunBinding, StunError, DEFAULT_STUN_SERVERS};
 pub use candidates::{outbound_candidates, with_port};
 pub use registry::{race_punchers, PluginRegistry, PluginReport};
 pub use crypto::{CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};

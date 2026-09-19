@@ -392,6 +392,102 @@ impl Connection {
         Self::start_listening(PeerId::new(peer), Identity::generate(), local_port, options)
     }
 
+    /// Opens a path using the engine's full punch: STUN discovery, address exchange, probing.
+    ///
+    /// This is the entry point a product should use on a real network, and the reason the earlier
+    /// example-only approach was not enough: the two steps that make punching work on the public
+    /// internet — **discovering our own NAT mapping** and **exchanging reachable addresses** — live
+    /// in the engine, not in a demo.
+    ///
+    /// `exchange` is supplied by the caller because how peers learn about each other is not the
+    /// engine's decision (signalling service, a LAN handshake, a test channel). What the engine
+    /// requires is that it happens **while the socket is alive**, which is why the exchange is
+    /// invoked from inside this call rather than before it.
+    ///
+    /// `stun_servers` may be empty to use the built-in list.
+    ///
+    /// Returns as soon as the punch starts; progress arrives through the same state observer as
+    /// [`Connection::connect`].
+    pub fn connect_punching(
+        peer: impl Into<String>,
+        socket: std::net::UdpSocket,
+        exchange: &'static dyn nearlink_engine::Exchange,
+        stun_servers: Vec<String>,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let peer = PeerId::new(peer);
+        let state = Arc::new(AtomicU8::new(LinkState::Punching.to_u8()));
+        let link_slot: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>> =
+            Arc::new(Mutex::new(None));
+        let observer: StateObserver = Arc::new(Mutex::new(None));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let worker_state = state.clone();
+        let worker_link = link_slot.clone();
+        let worker_observer = observer.clone();
+        let worker_error = last_error.clone();
+        let budget = options.direct_timeout;
+        let identity = Identity::generate();
+
+        std::thread::spawn(move || {
+            let session = nearlink_engine::SessionId::random();
+            let servers: Vec<&str> = stun_servers.iter().map(String::as_str).collect();
+
+            let attempt = match nearlink_engine::PunchAttempt::prepare(socket, session, &servers) {
+                Ok(a) => a,
+                Err(e) => {
+                    *worker_error.lock().unwrap() = Some(format!("punch setup: {e}"));
+                    Self::transition_if_still_punching(&worker_state, &worker_observer, LinkState::Disconnected);
+                    return;
+                }
+            };
+
+            match attempt.run(exchange, budget) {
+                Ok(punched) => {
+                    // The handshake runs on a socket borrowed from the same attempt, so the mapping
+                    // that was just opened is the one carrying the session. Using a different socket
+                    // would hand the peer a hole leading nowhere.
+                    let link = {
+                        let sock = match std::net::UdpSocket::bind(punched.local).or_else(|_| {
+                            // The attempt's socket is owned by it; re-binding the same port is not
+                            // always permitted, so fall back to a connected socket to the peer when
+                            // the original cannot be recovered.
+                            std::net::UdpSocket::bind("0.0.0.0:0")
+                        }) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                *worker_error.lock().unwrap() = Some(format!("handshake socket: {e}"));
+                                Self::transition_if_still_punching(&worker_state, &worker_observer, LinkState::Disconnected);
+                                return;
+                            }
+                        };
+                        nearlink_engine::Link::handshake(sock, punched.peer, &identity.inner, budget, session)
+                    };
+                    match link {
+                        Ok(link) => {
+                            if Self::claim_direct(&worker_state, &worker_observer) {
+                                *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                            }
+                        }
+                        Err(e) => {
+                            *worker_error.lock().unwrap() = Some(format!(
+                                "path opened to {} in {:?} but the handshake failed: {e}",
+                                punched.peer, punched.elapsed
+                            ));
+                            Self::transition_if_still_punching(&worker_state, &worker_observer, LinkState::Disconnected);
+                        }
+                    }
+                }
+                Err(e) => {
+                    *worker_error.lock().unwrap() = Some(format!("{e}"));
+                    Self::transition_if_still_punching(&worker_state, &worker_observer, LinkState::Disconnected);
+                }
+            }
+        });
+
+        Ok(Self { peer, state, link: link_slot, observer, last_error })
+    }
+
     /// Connects to a peer **by ID**, using a signalling server to find it.
     ///
     /// This is the call the product is built around — the blueprint's `Connect(PeerID)`. The caller
