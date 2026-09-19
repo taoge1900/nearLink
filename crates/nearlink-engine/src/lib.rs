@@ -53,7 +53,7 @@ pub mod registry;
 
 pub use builtin::{builtin_plugins, RouteProbePlugin, UdpPunchPlugin};
 pub use nearlink_plugin_abi::{NetworkEnvironment, PluginId, PluginKind};
-pub use nearlink_protocol::SessionId;
+pub use nearlink_protocol::{Message, SessionId};
 pub use candidates::{outbound_candidates, with_port};
 pub use registry::{race_punchers, PluginRegistry, PluginReport};
 pub use crypto::{CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};

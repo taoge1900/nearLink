@@ -56,14 +56,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn connect_options() -> ConnectOptions {
     ConnectOptions {
-        direct_timeout: Duration::from_secs(3),
+        // Sized for a two-machine test driven through a chat bridge, where starting the far end
+        // costs several seconds of HTTP round trips. On a LAN this would be absurdly generous; here
+        // it is the difference between "the test cannot be run" and "the test runs".
+        direct_timeout: Duration::from_secs(90),
         local_port: 0,
     }
 }
 
 /// Waits for the link, exchanges one message each way, reports the measured path.
 fn run_session(conn: &Connection, first_message: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(100);
     while conn.state() == LinkState::Punching && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
