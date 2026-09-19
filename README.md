@@ -67,7 +67,8 @@ closed is the tuning. See `PRIVACY.md` for what that tuning does and does not co
 |---|---|---|
 | `crates/nearlink-protocol` | The wire format: what two nodes say to each other, byte for byte. Public by design | Apache-2.0 |
 | `crates/nearlink-engine` | The connection engine: punch, handshake, encrypted link. The closed-core candidate | Apache-2.0 (to be relicensed on extraction) |
-| `crates/nearlink-sdk` | The public API: `connect` / `listen` / `on_state_change` / `metrics` | Apache-2.0 |
+| `crates/nearlink-signaling` | The introduction service: tells two peers where each other might be, and nothing else | Apache-2.0 |
+| `crates/nearlink-sdk` | The public API: `connect_by_id` / `listen_by_id` / `on_state_change` / `metrics` | Apache-2.0 |
 | `crates/nearlink-mcp` | Local-only diagnosis API + MCP server, so any AI assistant can read and repair network state | Apache-2.0 |
 | `openapi.json` | The diagnosis/control API contract, written to be read by a model as much as by a code generator | Apache-2.0 |
 
@@ -78,30 +79,36 @@ The relay service is **not** in this repository.
 **The connection path works.** Two independent processes punch through, handshake, and exchange
 encrypted data — verified on both IPv4 and IPv6. The SDK's calls are real, not stubs.
 
-Try it:
+Try it — the whole path, signalling included, in one command:
 
 ```bash
-cargo run --example punch_demo -- listen 21118              # terminal 1
-cargo run --example punch_demo -- connect 127.0.0.1:21118   # terminal 2
+cargo run --example connect_by_id     # starts a signalling server, then two peers
+                                      # find each other BY ID, authenticate, and exchange
+cargo run --example punch_demo -- listen 21118   # or the two-terminal version: punch only,
+cargo run --example punch_demo -- connect 127.0.0.1:21118
 ```
 
 ### What is not here yet
 
 Listed plainly, because a status section that reports only wins is marketing:
 
-- **NAT traversal is unverified.** The punch, handshake and encryption are exercised end to end —
-  but only on loopback, where there is no NAT to cross. The punching *strategy* (which candidate
-  first, how long to wait on each, when to give up on symmetric NAT) is exactly what loopback
-  cannot test. That is what the closed core is for, and it needs two machines behind different
-  NATs to prove.
-- **No signalling.** Finding a peer's candidate addresses is the signalling service's job, and it
-  does not exist here. Callers supply addresses directly.
-- **No relay.** When no direct path is found, the engine reports it and stops.
-- **No forward secrecy.** The handshake uses long-term keys, so a later key compromise would
-  decrypt previously recorded traffic. The standard fix needs a signature primitive that is not
-  available in this build environment's offline crate cache.
-- **No plugin system.** The pluggable-punching architecture (blueprint §4) is not started.
+- **NAT traversal is unverified.** The signalling, punch, handshake, authentication and encryption
+  are exercised end to end — but only on loopback, where there is no NAT to cross. A candidate
+  punch toward this machine's routable address is dropped by its own host firewall (inbound UDP to
+  a port no rule allows is blocked by default), and crossing a *foreign* NAT is the thing the
+  closed core exists to do. Both need two machines behind different NATs to prove.
+- **The signalling server is a single process with an in-memory registry.** No persistence, no
+  clustering, no rate limiting. It re-registers on restart, which is fine for a demo and not fine
+  for a service.
+- **No relay.** When no direct path is found, the engine reports it and stops. A relayed link is
+  the product's floor, and it does not exist yet.
+- **No plugin system.** The pluggable-punching architecture (blueprint §4) is not started — which
+  matters more than it sounds, because that is the mechanism by which the engine is supposed to
+  get better at specific networks over time.
 - **No language bindings.** Python/Go SDKs do not exist.
+- **No transcript binding in the handshake.** Each signature covers its own role, session and
+  ephemeral key, but there is no hash over both directions, so the two messages are not bound into
+  one transcript. Documented in `crates/nearlink-engine/src/crypto.rs` rather than left implicit.
 
 ## A note on what NearLink is for
 
