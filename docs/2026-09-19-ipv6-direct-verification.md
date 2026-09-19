@@ -144,3 +144,37 @@ HEALTH held=60.18s sent=185 recv=185 rtt=Some(28) rejected=0 failures=0
 稳态已达标，但**"要等好几分钟才连上"是不可接受**的——而且它表现为随机（轮次对齐才成功），
 比稳定失败更难诊断。已把该结论记入 任务08 的待办。
 
+
+---
+
+# 补记二（2026-09-20）：建连慢的第二个根因 —— 握手只发一次 Hello，且等待期间不应答对方的 Hello
+
+修掉打洞互斥（见补记一）后，打洞阶段立刻正常：**`PATH OPEN after 14 ms (1 probe)`**，不再是
+11294 探针打满 180 s 后失败。但随即暴露出握手段的同类缺陷，实测证据（同一轮、两端日志）：
+
+| 端 | 角色 | 结果 |
+|---|---|---|
+| 对端 | initiator（18:55:03 打开） | 连发 300 s，`handshake failed: no direct path was found within the budget` |
+| 本机 | responder（18:55:04 打开） | `accept did not complete ...`（120 s 无任何入站握手包）→ 翻转为 initiator |
+
+**两端都已打通（各自都收到过对方的探针），却都收不到对方的握手包。** 代码上的原因有两条，
+都在 `link.rs`：
+
+1. **`handshake()` 只在进入循环前发一次 `Hello`**（`link.rs:252`），之后循环里等 `HelloAck`，
+   而循环中补发的是 `Punch`（`link.rs:289`）——**不重发 Hello**。于是"对端晚一秒才开始 accept"
+   这件事无法补救：那一秒之后，世界上不再有 Hello 了。
+2. **等待 `HelloAck` 的循环只匹配 `HelloAck`**（`link.rs:264-266`），**不处理收到的 `Hello`**。
+   于是"两端都翻转为 initiator"无法收敛：各发各的 Hello，谁也不应答谁。
+
+这解释了为什么此前能连通却总是要 2–3 轮：**只有两端恰好同时处于打洞阶段**（run 2 就是如此，
+所以那一次 responder 在同秒内就 accept 成功），单次 Hello 才落在 accept 已开始之后。
+只要两端差一秒（run 3），就必然打到 300 s 预算耗尽。
+
+**修法**（下一步实现，两条都要）：
+- `handshake` 按固定间隔**重发 Hello**，直到收到 HelloAck 或超时（与打洞重发探针同理）；
+- 等待 HelloAck 期间**同时应答收到的 Hello**（回 HelloAck 并以对方 Hello 建链），
+  这样"双方都是 initiator"也能收敛。
+
+**与补记一的关系**：补记一的修法让打洞也能凭 `Hello` 打开，这在 run 3 里恰好把对端那**唯一一个**
+Hello 消耗掉了，使缺陷 1 更致命。两条修法必须一起上：打洞接受 Hello 是对的（判据不应排斥
+在场证据），但握手必须重发 Hello，否则"接受"变成"抢走"。
