@@ -409,6 +409,12 @@ pub struct Connection {
     /// Without it a supervisor is a thread that outlives its connection: harmless in a process that
     /// exits, a leak in one that connects to many peers over time.
     stopped: Arc<AtomicBool>,
+    /// Whether the connection's first attempt has finished, one way or the other.
+    ///
+    /// The supervisor must not establish while the first attempt is still running: two attempts to
+    /// the same peer would open two sessions, and the peer authenticates one of them -- leaving this
+    /// side holding a link the peer has never heard of, which looks exactly like a broken path.
+    initial_done: Arc<AtomicBool>,
 }
 
 impl Connection {
@@ -569,6 +575,7 @@ impl Connection {
             observer,
             last_error,
             stopped: Arc::new(AtomicBool::new(false)),
+            initial_done: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -723,16 +730,15 @@ impl Connection {
         }
     }
 
-    /// Watches a connection and re-establishes it when the link dies.
+    /// Keeps a connection connected: establishes it when there is no link, replaces it when it dies.
     ///
-    /// Liveness is judged from the link's own received-packet counter: if it has not moved across a
-    /// probe interval the link is *suspected* dead, and a round trip is attempted to confirm before
-    /// anything is torn down. Confirming matters because a caller that has briefly stopped reading
-    /// freezes that counter too, and reconnecting a healthy link is worse than waiting one more
-    /// interval.
+    /// Both halves matter, and the first version had only the second. Re-establishing after an
+    /// established link dies is the obvious case; but a *reconnect attempt that fails* leaves the
+    /// connection with no link at all, and a supervisor that only watched for death would sit there
+    /// watching an empty slot for ever. Observed on two real machines: both ends reported
+    /// `Punching` with frozen counters, each waiting for the other, neither trying.
     ///
-    /// The retry re-resolves through signalling and binds a **new** socket: a retry that reused the
-    /// old mapping would be retrying the very thing that broke.
+    /// So the loop is written around "is there a link?" rather than "did the link die?".
     fn supervise(
         connection: &Self,
         target: SignalingTarget,
@@ -744,76 +750,83 @@ impl Connection {
         let observer = connection.observer.clone();
         let last_error = connection.last_error.clone();
         let stopped = connection.stopped.clone();
+        let initial_done = connection.initial_done.clone();
         let policy = options.reconnect;
 
         std::thread::spawn(move || {
             let registry = default_registry();
-            let mut remaining = policy.attempts;
+            let mut attempts_left = policy.attempts;
+
+            // Let the connection's own first attempt finish first: a supervisor that established in
+            // parallel would race it, and two links to one peer means one of them is a session the
+            // peer never agreed to.
+            while !initial_done.load(Ordering::SeqCst) && !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
 
             while !stopped.load(Ordering::SeqCst) {
-                std::thread::sleep(policy.probe_interval);
+                if link_slot.lock().unwrap().is_none() {
+                    if attempts_left == 0 {
+                        *last_error.lock().unwrap() =
+                            Some("no link, and no reconnect attempts remain".into());
+                        Self::publish_state(&state, &observer, LinkState::Disconnected);
+                        return;
+                    }
+                    attempts_left -= 1;
+
+                    std::thread::sleep(policy.backoff);
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+
+                    let attempt = Self::resolve(
+                        target.server,
+                        &target.local_id,
+                        &target.peer_id,
+                        &identity,
+                        target.local_port,
+                    )
+                    .and_then(|(candidates, _fresh)| {
+                        Self::establish(
+                            &registry,
+                            &identity,
+                            &candidates,
+                            target.local_port,
+                            options.local_addr,
+                            options.direct_timeout,
+                            // The identity is the one learned when the connection was first set up.
+                            // Re-reading it from this lookup would let a compromised service rotate
+                            // in a substitute on the retry, which is precisely the attack the
+                            // original check exists to stop.
+                            Some(target.expected),
+                        )
+                        .map_err(Error::Signaling)
+                    });
+
+                    match attempt {
+                        Ok(link) => {
+                            *link_slot.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                            Self::publish_state(&state, &observer, LinkState::Direct);
+                        }
+                        Err(e) => {
+                            *last_error.lock().unwrap() = Some(format!("reconnect failed: {e}"));
+                            // Stay in Punching, and try again: the peer may be mid-boot, and a
+                            // connection that stopped trying would never come back.
+                            Self::publish_state(&state, &observer, LinkState::Punching);
+                        }
+                    }
+                    continue;
+                }
 
                 let Some(link) = link_slot.lock().unwrap().clone() else {
-                    // Nothing established yet: the initial attempt owns this window.
                     continue;
                 };
-
-                if !Self::link_is_dead(&link, policy.probe_interval, policy.probe_timeout) {
-                    continue;
-                }
-
-                if remaining == 0 {
-                    *last_error.lock().unwrap() =
-                        Some("the link was lost and no reconnect attempts remain".into());
-                    Self::publish_state(&state, &observer, LinkState::Disconnected);
-                    return;
-                }
-                remaining -= 1;
-
-                // Report the loss as what it is: back to punching, not still direct. A UI left
-                // showing "connected" for the length of a reconnect would be lying.
-                Self::publish_state(&state, &observer, LinkState::Punching);
-                *link_slot.lock().unwrap() = None;
-                drop(link);
-
-                std::thread::sleep(policy.backoff);
-                if stopped.load(Ordering::SeqCst) {
-                    return;
-                }
-
-                let attempt = Self::resolve(
-                    target.server,
-                    &target.local_id,
-                    &target.peer_id,
-                    &identity,
-                    target.local_port,
-                )
-                .and_then(|(candidates, _fresh)| {
-                    Self::establish(
-                        &registry,
-                        &identity,
-                        &candidates,
-                        target.local_port,
-                        options.local_addr,
-                        options.direct_timeout,
-                        // The identity is the one learned when the connection was first set up.
-                        // Re-reading it from this lookup would let a compromised service rotate in a
-                        // substitute on the retry, which is precisely the attack the original check
-                        // exists to stop.
-                        Some(target.expected),
-                    )
-                    .map_err(Error::Signaling)
-                });
-
-                match attempt {
-                    Ok(link) => {
-                        *link_slot.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
-                        Self::publish_state(&state, &observer, LinkState::Direct);
-                    }
-                    Err(e) => {
-                        *last_error.lock().unwrap() = Some(format!("reconnect failed: {e}"));
-                        Self::publish_state(&state, &observer, LinkState::Punching);
-                    }
+                if Self::link_is_dead(&link, policy.probe_interval, policy.probe_timeout) {
+                    // Report the loss as what it is: back to punching, not still direct. A UI left
+                    // showing "connected" for the length of a reconnect would be lying.
+                    Self::publish_state(&state, &observer, LinkState::Punching);
+                    *link_slot.lock().unwrap() = None;
+                    drop(link);
                 }
             }
         });
@@ -1012,11 +1025,13 @@ impl Connection {
         let observer: StateObserver = Arc::new(Mutex::new(None));
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        let initial_done = Arc::new(AtomicBool::new(false));
 
         let worker_state = state.clone();
         let worker_link = link_slot.clone();
         let worker_observer = observer.clone();
         let worker_error = last_error.clone();
+        let worker_done = initial_done.clone();
         let budget = options.direct_timeout;
 
         let registry = default_registry();
@@ -1045,9 +1060,11 @@ impl Connection {
                     );
                 }
             }
+            // Whichever way it went, the first attempt is over and a supervisor may act.
+            worker_done.store(true, Ordering::SeqCst);
         });
 
-        Ok(Self { peer, state, link: link_slot, observer, last_error, stopped })
+        Ok(Self { peer, state, link: link_slot, observer, last_error, stopped, initial_done })
     }
 
     /// Waits for a peer to reach this device **by ID**, publishing its addresses through a
@@ -1249,6 +1266,8 @@ impl Connection {
             observer,
             last_error,
             stopped,
+            // The listener has no first attempt to wait for: it accepts whenever someone arrives.
+            initial_done: Arc::new(AtomicBool::new(true)),
         })
     }
 
