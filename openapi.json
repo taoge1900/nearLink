@@ -1,0 +1,215 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "NearLink local diagnosis and control API",
+    "version": "0.1.0",
+    "description": "The local-only surface of NearLink. Written to be read by a language model as much as by a code generator: every operation explains WHEN to call it and what the user is entitled to expect, not merely what bytes go in and out.\n\nScope rules that apply to every operation here:\n- The server binds 127.0.0.1 only. If you reach this API over any other interface, treat the endpoint as hostile.\n- These operations describe network conditions. They never return screen content, keystrokes, file contents, or anything that identifies the user.\n- Read operations are free. Anything that changes the machine requires a prior user authorization token; without it the call is refused rather than escalated.",
+    "contact": {
+      "name": "NearLink project",
+      "url": "https://github.com/taoge1900/nearLink"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:9876",
+      "description": "Loopback only. This is the sole supported binding; there is no remote variant."
+    }
+  ],
+  "tags": [
+    {
+      "name": "read",
+      "description": "Safe to call at any time, including while a session is live. No user authorization needed."
+    },
+    {
+      "name": "action",
+      "description": "Changes the machine or its network configuration. Requires a user authorization token obtained through the one-time consent flow. Refuse to call these speculatively: ask the user what they want first, then call."
+    }
+  ],
+  "paths": {
+    "/api/v1/diagnosis": {
+      "get": {
+        "tags": ["read"],
+        "operationId": "getDiagnosis",
+        "summary": "Read the current connectivity state and what is blocking a direct link",
+        "description": "Call this FIRST, before suggesting or attempting any repair, whenever the user reports that a connection is slow, unstable, or refuses to establish. Do not guess at causes: this operation reports what was actually measured.\n\nThe response separates 'what is wrong' (blockers) from 'what the network looks like' (network_environment). Each blocker carries a solution_hint written for you to act on, and a flag saying whether fixing it needs privileges.\n\nWhen a blocker's fix needs privileges, explain it to the user in their own language and ask once. If they decline, report the current state and stop — do not re-ask, and do not present network terminology as a choice the user must make.",
+        "responses": {
+          "200": {
+            "description": "Current diagnosis",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Diagnosis" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/actions": {
+      "post": {
+        "tags": ["action"],
+        "operationId": "runAction",
+        "summary": "Perform a repair that the user has authorized",
+        "description": "Call this only after (a) getDiagnosis identified a specific blocker, (b) its solution_hint names this action, and (c) the user has authorized it. If no valid authorization token is presented the call is refused — this refusal is correct behaviour, not an error to work around.\n\nThe action whitelist is closed. Calling anything not listed here is a client bug; do not attempt to discover additional actions.\n\nPrefer the least invasive action that resolves the blocker. test_connection costs nothing and should be preferred whenever it is sufficient to confirm a diagnosis.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ActionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Action executed (or a no-op reported honestly)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionResult" }
+              }
+            }
+          },
+          "403": {
+            "description": "No valid authorization for a privileged action. Report this to the user as 'this needs your permission', never as a failure of the network."
+          },
+          "400": {
+            "description": "Unknown action, or parameters outside the whitelist"
+          }
+        }
+      }
+    },
+    "/agent-manifest.txt": {
+      "get": {
+        "tags": ["read"],
+        "operationId": "getAgentManifest",
+        "summary": "Plain-language self-description, written for a model to read",
+        "description": "Fetch this once when you first encounter NearLink on a machine, before calling anything else. It states what NearLink is, which states call for which action, and how to call it — in prose, because prose is what transfers across models without training.",
+        "responses": {
+          "200": {
+            "description": "Manifest text",
+            "content": { "text/plain": { "schema": { "type": "string" } } }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Diagnosis": {
+        "type": "object",
+        "description": "What was measured, not what was assumed. A field that could not be determined is reported as unknown rather than omitted, so that 'absent' never has to be guessed at.",
+        "required": ["status", "blockers", "network_environment"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["ok", "direct", "relayed", "no_direct_path", "engine_unavailable"],
+            "description": "Current link state. 'relayed' means connected but through a fallback path — degraded, not broken. Never present it to the user as an error."
+          },
+          "blockers": {
+            "type": "array",
+            "description": "Obstacles that are preventing, or degrading, a direct link. Empty means nothing was found wrong. Absence of a blocker is not proof the network is optimal — only that nothing was detected.",
+            "items": { "$ref": "#/components/schemas/Blocker" }
+          },
+          "network_environment": {
+            "$ref": "#/components/schemas/NetworkEnvironment"
+          },
+          "sampled_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When this diagnosis was taken. Measurements age; do not present stale numbers as current."
+          }
+        }
+      },
+      "Blocker": {
+        "type": "object",
+        "required": ["type", "detail", "requires_privilege"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "firewall_blocked",
+              "upnp_disabled",
+              "adapter_binding_disabled",
+              "no_usable_address",
+              "probe_unverified",
+              "peer_path_failed"
+            ],
+            "description": "The class of obstacle. 'probe_unverified' means the check could not be completed — it is an unknown, NOT evidence that IPv6 is blocked by the carrier. Do not upgrade an unknown into a diagnosis."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Human- and model-readable specifics, e.g. which adapter, which port, which direction."
+          },
+          "solution_hint": {
+            "type": "string",
+            "description": "What would resolve this, phrased so that you can turn it into an explanation for a non-technical user. Never present this string verbatim to the user if it contains network terminology — translate it into an action they recognise."
+          },
+          "requires_privilege": {
+            "type": "boolean",
+            "description": "True if resolving it needs an authorized action. If true, ask the user once; on refusal, stop asking."
+          },
+          "suggested_action": {
+            "type": "string",
+            "description": "The action id from /api/v1/actions that addresses this blocker, if one exists."
+          }
+        }
+      },
+      "NetworkEnvironment": {
+        "type": "object",
+        "description": "Anonymised description of the network. Everything here is already aggregated to the point where it cannot identify a person.",
+        "properties": {
+          "isp": { "type": "string", "description": "Carrier, if resolvable." },
+          "nat_type": {
+            "type": "string",
+            "enum": ["full_cone", "restricted_cone", "port_restricted", "symmetric", "unknown"]
+          },
+          "has_public_ipv6": {
+            "type": "boolean",
+            "description": "Whether a usable global IPv6 address exists. A machine merely HAVING an address is not evidence it is usable; this field reflects the gate check."
+          },
+          "address_family_in_use": {
+            "type": "string",
+            "enum": ["ipv4", "ipv6", "unknown"]
+          }
+        }
+      },
+      "ActionRequest": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["test_connection", "add_firewall_rule", "enable_upnp_client", "restart_network_service"],
+            "description": "Closed whitelist. 'test_connection' is read-only and safe; the others are privileged."
+          },
+          "params": {
+            "type": "object",
+            "description": "Action-specific parameters, validated against the whitelist. Never used to pass arbitrary system commands.",
+            "additionalProperties": { "type": "string" }
+          },
+          "authorization_token": {
+            "type": "string",
+            "description": "Issued by the one-time user consent flow and stored locally. Its presence is what distinguishes 'the user agreed' from 'the assistant decided'."
+          }
+        }
+      },
+      "ActionResult": {
+        "type": "object",
+        "required": ["action", "performed", "outcome"],
+        "properties": {
+          "action": { "type": "string" },
+          "performed": {
+            "type": "boolean",
+            "description": "False when the action was unnecessary or already in effect. Report that honestly rather than implying a change was made."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "What actually happened. If the measured result is unchanged, say so — do not narrate an improvement that was not measured."
+          }
+        }
+      }
+    }
+  }
+}

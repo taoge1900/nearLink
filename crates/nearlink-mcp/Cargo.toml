@@ -1,0 +1,17 @@
+[package]
+name = "nearlink-mcp"
+description = "NearLink MCP server and local diagnosis API — lets any AI assistant understand and repair the network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nearlink-mcp"
+path = "src/main.rs"
+
+[dependencies]
+nearlink-sdk = { path = "../nearlink-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
