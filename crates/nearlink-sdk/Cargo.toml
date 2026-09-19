@@ -8,5 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+nearlink-engine = { path = "../nearlink-engine" }
 serde = { workspace = true }
 serde_json = { workspace = true }

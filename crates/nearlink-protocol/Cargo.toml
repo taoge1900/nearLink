@@ -1,0 +1,11 @@
+[package]
+name = "nearlink-protocol"
+description = "NearLink wire protocol — the public vocabulary two nodes speak"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rand = "0.8"

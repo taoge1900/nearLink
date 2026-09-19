@@ -1,0 +1,624 @@
+//! One link to one peer: punch, handshake, then carry data.
+//!
+//! ## Why the punch phase looks like this
+//!
+//! A UDP hole is opened by sending **outbound** from both sides at once. The hard part is not
+//! sending the packet — it is agreeing *when*, and it is the reason the signalling service does
+//! time synchronisation at all: if one side starts probing thirty seconds before the other, every
+//! probe is dropped and the attempt is wasted.
+//!
+//! This implementation therefore makes the initiator do the waiting: it sends punch probes on a
+//! fixed cadence for as long as the budget allows, and treats *any* packet bearing the session id
+//! as proof that the path is open. The responder replies to the first probe it sees and then
+//! follows the same rule. Neither side needs to know the other's clock.
+//!
+//! ## What "the path is open" means, and what it does not
+//!
+//! Receiving one probe proves packets get *in*. It does not prove the reverse, and it says nothing
+//! about quality — a path that delivers one probe out of fifty is open and unusable. So the
+//! handshake that follows is not ceremony: completing it in both directions is the real proof, and
+//! the round-trip measurement taken during it is the first honest number we have about the path.
+
+use crate::crypto::{CryptoError, Identity, SessionKey};
+use nearlink_protocol::{Candidate, Message, SessionId, MAX_PAYLOAD};
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How often the initiator repeats a punch probe.
+///
+/// 150 ms matches the staggering the product spec sets for candidate pairing: fast enough that a
+/// full sweep of several candidates fits in the budget, slow enough not to look like a flood to a
+/// middlebox.
+pub const PUNCH_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Receiving buffer size. Larger than [`MAX_PAYLOAD`] plus headers so that a datagram is never
+/// silently truncated by the buffer being exactly the size we expect.
+const RECV_BUF: usize = 2048;
+
+/// Where the link is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// Racing candidates; no confirmed path yet.
+    Punching,
+    /// A path carries traffic in both directions and the handshake is complete.
+    Direct,
+    /// The link is gone.
+    Disconnected,
+}
+
+/// Live measurements for one link.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinkMetrics {
+    /// Most recent round-trip time, in milliseconds. `None` until measured.
+    pub rtt_ms: Option<u32>,
+    /// Whether the winning path is IPv6.
+    pub is_ipv6: bool,
+    /// Packets sent.
+    pub sent: u64,
+    /// Packets received.
+    pub received: u64,
+    /// Packets that failed to authenticate (tampered, replayed, or from a stale session).
+    pub rejected: u64,
+}
+
+/// Why a link could not be established.
+#[derive(Debug)]
+pub enum LinkError {
+    /// The OS rejected a socket operation.
+    Io(io::Error),
+    /// No path opened within the budget. Not an error in the network's judgment — just no path
+    /// found this time, which is a normal outcome on symmetric NAT.
+    NoPathWithinBudget,
+    /// A peer sent a public key we must refuse (low-order point).
+    UnacceptablePeerKey,
+    /// The handshake completed but a message failed to authenticate.
+    Crypto(CryptoError),
+    /// The link is not in a state where this call makes sense.
+    WrongState(LinkState),
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "socket error: {e}"),
+            Self::NoPathWithinBudget => f.write_str("no direct path was found within the budget"),
+            Self::UnacceptablePeerKey => f.write_str("peer offered an unusable public key"),
+            Self::Crypto(e) => write!(f, "cryptographic failure: {e}"),
+            Self::WrongState(s) => write!(f, "link is {s:?}, which does not allow that call"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+impl From<io::Error> for LinkError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// An established link.
+pub struct Link {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    session: SessionId,
+    key: SessionKey,
+    state: LinkState,
+    /// Monotonic send counter: the AES-GCM nonce source. See `crypto::SessionKey::seal`.
+    send_counter: AtomicU64,
+    /// Highest sequence number accepted so far, for replay rejection.
+    highest_seq: Mutex<u32>,
+    sent: AtomicU64,
+    received: AtomicU64,
+    rejected: AtomicU64,
+    /// Last measured round-trip time, in **microseconds**, or [`RTT_UNMEASURED`].
+    ///
+    /// Stored in microseconds and with an explicit sentinel rather than "0 means unset": a
+    /// sub-millisecond path — which loopback and a LAN both are — legitimately measures 0 ms, and
+    /// a representation that cannot tell that apart from "never measured" reports *no data* for a
+    /// perfectly measured path. That is the same mistake as reading an unverified check as a
+    /// failed one, and it is worth spending a sentinel to avoid.
+    rtt_us: AtomicU64,
+}
+
+/// Sentinel for "round-trip time has never been measured".
+const RTT_UNMEASURED: u64 = u64::MAX;
+
+impl Link {
+    /// Establishes a link by racing toward `peer`.
+    ///
+    /// Blocks until the handshake completes or `budget` expires. The caller decides the budget:
+    /// the product spec's connection-time red line is P50 ≤ 2 s, so the engine's own budget is
+    /// deliberately shorter than that, leaving room for the candidate sweep that precedes it.
+    pub fn connect(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+    ) -> Result<Self, LinkError> {
+        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
+        let session = SessionId::random();
+        let deadline = Instant::now() + budget;
+
+        // Phase 1: open the path. Probes go out on a cadence and *any* inbound packet carrying our
+        // session id counts as an opening — we do not require it to be an ack, because a peer whose
+        // own probe reached us before our ack did is already proof enough.
+        let mut peer_seen = false;
+        while Instant::now() < deadline && !peer_seen {
+            socket.send_to(&Message::Punch { session }.encode(), peer)?;
+            peer_seen = Self::drain_for_session(&socket, &session, None)?;
+        }
+        if !peer_seen {
+            return Err(LinkError::NoPathWithinBudget);
+        }
+
+        // Phase 2: handshake. The initiator offers its key first.
+        let my_public = identity.public_key();
+        socket.send_to(&Message::Hello { session, ephemeral: my_public }.encode(), peer)?;
+
+        let mut key = None;
+        while Instant::now() < deadline && key.is_none() {
+            match Self::recv_message(&socket, Some(session)) {
+                Ok(Some(Message::HelloAck { ephemeral, .. })) => {
+                    let shared = identity
+                        .diffie_hellman(&ephemeral)
+                        .ok_or(LinkError::UnacceptablePeerKey)?;
+                    key = Some(shared.derive_session_key(&session));
+                }
+                Ok(Some(Message::PunchAck { .. })) | Ok(None) => {
+                    // Keep the mapping alive while waiting for the peer's ack: a NAT that has not
+                    // yet seen return traffic is within its rights to drop the mapping.
+                    socket.send_to(&Message::Punch { session }.encode(), peer)?;
+                }
+                Ok(Some(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let key = key.ok_or(LinkError::NoPathWithinBudget)?;
+
+        Ok(Self::new(socket, peer, session, key))
+    }
+
+    /// Accepts a link from whoever reaches this socket first.
+    ///
+    /// The peer address is learned from the traffic rather than configured, because on a real
+    /// network the address a peer appears to come from is precisely what we cannot know in
+    /// advance — NAT is the whole reason this engine exists.
+    pub fn accept(socket: UdpSocket, identity: &Identity, budget: Duration) -> Result<Self, LinkError> {
+        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
+        let deadline = Instant::now() + budget;
+
+        // Phase 1: wait for a probe, and answer it. Answering is what opens *our* side of the hole.
+        let (peer, session) = loop {
+            if Instant::now() >= deadline {
+                return Err(LinkError::NoPathWithinBudget);
+            }
+            match Self::recv_message(&socket, None)? {
+                Some(Message::Punch { session }) | Some(Message::Hello { session, .. }) => {
+                    let from = Self::last_sender().ok_or(LinkError::NoPathWithinBudget)?;
+                    socket.send_to(&Message::PunchAck { session }.encode(), from)?;
+                    break (from, session);
+                }
+                _ => continue,
+            }
+        };
+
+        // Phase 2: complete the handshake.
+        let my_public = identity.public_key();
+        let mut key = None;
+        while Instant::now() < deadline {
+            match Self::recv_message(&socket, Some(session)) {
+                Ok(Some(Message::Hello { ephemeral, .. })) => {
+                    let shared = identity
+                        .diffie_hellman(&ephemeral)
+                        .ok_or(LinkError::UnacceptablePeerKey)?;
+                    key = Some(shared.derive_session_key(&session));
+                    socket.send_to(
+                        &Message::HelloAck { session, ephemeral: my_public }.encode(),
+                        peer,
+                    )?;
+                    break;
+                }
+                Ok(Some(Message::Punch { .. })) => {
+                    socket.send_to(&Message::PunchAck { session }.encode(), peer)?;
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let key = key.ok_or(LinkError::NoPathWithinBudget)?;
+
+        Ok(Self::new(socket, peer, session, key))
+    }
+
+    fn new(socket: UdpSocket, peer: SocketAddr, session: SessionId, key: SessionKey) -> Self {
+        Self {
+            socket,
+            peer,
+            session,
+            key,
+            state: LinkState::Direct,
+            send_counter: AtomicU64::new(0),
+            highest_seq: Mutex::new(0),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            rtt_us: AtomicU64::new(RTT_UNMEASURED),
+        }
+    }
+
+    /// Sends application data.
+    pub fn send(&self, data: &[u8]) -> Result<(), LinkError> {
+        if self.state != LinkState::Direct {
+            return Err(LinkError::WrongState(self.state));
+        }
+        if data.len() > MAX_PAYLOAD - 64 {
+            // Rejected rather than fragmented: see `nearlink_protocol::MAX_PAYLOAD`. The caller
+            // knows its own framing; the engine guessing would hide loss.
+            return Err(LinkError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "payload exceeds what one datagram can carry; split it at the caller",
+            )));
+        }
+        let counter = self.send_counter.fetch_add(1, Ordering::SeqCst);
+        let (c, nonce, ciphertext) = self.key.seal(counter, data).map_err(LinkError::Crypto)?;
+        let msg = Message::Data {
+            session: self.session,
+            seq: c as u32,
+            nonce,
+            ciphertext,
+        };
+        self.socket.send_to(&msg.encode(), self.peer)?;
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Waits for application data.
+    ///
+    /// Returns `Ok(None)` on timeout — a quiet link is normal, not an error, and a caller that
+    /// treats it as one will tear down perfectly healthy sessions.
+    pub fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, LinkError> {
+        self.socket.set_read_timeout(Some(timeout))?;
+        loop {
+            match Self::recv_message_raw(&self.socket)? {
+                None => return Ok(None),
+                Some((buf, _from)) => {
+                    // A data message that does not authenticate is counted and dropped, not
+                    // fatal: it may be a stale datagram from a previous session at the same port,
+                    // which is expected, not an attack. Dropping the whole link on one bad packet
+                    // would let anyone who can guess the port disconnect a session.
+                    let Ok(msg) = Message::decode(&buf) else {
+                        self.rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    match msg {
+                        Message::Data { session, seq, nonce, ciphertext }
+                            if session == self.session =>
+                        {
+                            let counter = seq as u64;
+                            match self.key.open(counter, &nonce, &ciphertext) {
+                                Ok(plain) => {
+                                    let mut highest = self.highest_seq.lock().unwrap();
+                                    if seq < *highest {
+                                        // Replay or reordering beyond what we tolerate. Counted
+                                        // separately from an auth failure: the packet was genuine,
+                                        // it just arrived twice.
+                                        self.rejected.fetch_add(1, Ordering::Relaxed);
+                                        continue;
+                                    }
+                                    *highest = seq;
+                                    drop(highest);
+                                    self.received.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(Some(plain));
+                                }
+                                Err(_) => {
+                                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                        }
+                        Message::Ping { session, token } if session == self.session => {
+                            let _ = self.socket.send_to(
+                                &Message::Pong { session, token }.encode(),
+                                self.peer,
+                            );
+                        }
+                        Message::Pong { .. } => {}
+                        _ => {
+                            self.rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measures round-trip time by sending a ping and timing the matching pong.
+    ///
+    /// The token is what makes this honest: matching on "the next pong" reports the round-trip of
+    /// *some* ping, which under load is not the one just sent, and silently understates latency.
+    pub fn measure_rtt(&self, timeout: Duration) -> Result<Duration, LinkError> {
+        use rand::RngCore;
+        let token = rand::rngs::OsRng.next_u32();
+        let start = Instant::now();
+        self.socket.send_to(
+            &Message::Ping { session: self.session, token }.encode(),
+            self.peer,
+        )?;
+        self.socket.set_read_timeout(Some(timeout))?;
+        loop {
+            match Self::recv_message_raw(&self.socket) {
+                Ok(Some((buf, _))) => {
+                    match Message::decode(&buf) {
+                        Ok(Message::Pong { token: t, .. }) if t == token => {
+                            let rtt = start.elapsed();
+                            self.rtt_us.store(rtt.as_micros() as u64, Ordering::Relaxed);
+                            return Ok(rtt);
+                        }
+                        // Answer the peer's ping even though we are mid-measurement ourselves.
+                        //
+                        // Without this, two peers that measure at the same moment starve each
+                        // other: each is waiting for a pong while holding back the other's. It is
+                        // a deadlock that only appears when both sides happen to be measuring,
+                        // which is exactly what two ends of a link do after connecting.
+                        Ok(Message::Ping { session, token }) if session == self.session => {
+                            let _ = self
+                                .socket
+                                .send_to(&Message::Pong { session, token }.encode(), self.peer);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None) => return Err(LinkError::NoPathWithinBudget),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Current state.
+    pub fn state(&self) -> LinkState {
+        self.state
+    }
+
+    /// The peer's address, as observed on the wire.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer
+    }
+
+    /// Live measurements.
+    pub fn metrics(&self) -> LinkMetrics {
+        let us = self.rtt_us.load(Ordering::Relaxed);
+        LinkMetrics {
+            // `Some(0)` is meaningful and distinct from `None`: it says the path was measured and
+            // the round trip is under a millisecond.
+            rtt_ms: if us == RTT_UNMEASURED { None } else { Some((us / 1000) as u32) },
+            is_ipv6: self.peer.is_ipv6(),
+            sent: self.sent.load(Ordering::Relaxed),
+            received: self.received.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Marks the link closed.
+    pub fn close(&mut self) {
+        self.state = LinkState::Disconnected;
+    }
+
+    // --- internals -------------------------------------------------------
+
+    /// Sender of the most recent datagram, used by `accept` to learn the peer address.
+    ///
+    /// A thread-local rather than a return value because `recv_message` is also used on paths that
+    /// discard the sender; threading it through every signature would add noise for one caller.
+    fn last_sender() -> Option<SocketAddr> {
+        LAST_SENDER.with(|c| c.get())
+    }
+
+    fn recv_message(
+        socket: &UdpSocket,
+        only_session: Option<SessionId>,
+    ) -> Result<Option<Message>, io::Error> {
+        match Self::recv_message_raw(socket)? {
+            None => Ok(None),
+            Some((buf, from)) => {
+                LAST_SENDER.with(|c| c.set(Some(from)));
+                let msg = Message::decode(&buf).ok();
+                Ok(match (msg, only_session) {
+                    (Some(m), Some(s)) if m.session() != s => None,
+                    (m, _) => m,
+                })
+            }
+        }
+    }
+
+    /// Reads one datagram, or `None` on timeout.
+    ///
+    /// A timeout is distinguished from every other socket error: only `WouldBlock`/`TimedOut` mean
+    /// "nothing arrived", and treating a real error as quiet would turn a broken socket into a
+    /// silently idle link.
+    fn recv_message_raw(socket: &UdpSocket) -> Result<Option<(Vec<u8>, SocketAddr)>, io::Error> {
+        let mut buf = [0u8; RECV_BUF];
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) => Ok(Some((buf[..n].to_vec(), from))),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
+            }
+            // A connection reset on a UDP socket is the OS reporting an ICMP port-unreachable for
+            // an earlier datagram. Windows surfaces it on the *next* socket call, so a probe to a
+            // closed port makes the following `recv_from` fail rather than time out.
+            //
+            // This must not be fatal. In a punch phase most candidates are unreachable — that is
+            // what a candidate sweep *is* — so treating "that address has nothing listening" as an
+            // error would abort the sweep on the first dead candidate and report a protocol
+            // failure for what is simply an empty address.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Consumes datagrams until one matches `session`, or the read times out.
+    fn drain_for_session(
+        socket: &UdpSocket,
+        session: &SessionId,
+        _ignored: Option<()>,
+    ) -> Result<bool, io::Error> {
+        while let Some((buf, _from)) = Self::recv_message_raw(socket)? {
+            if let Ok(msg) = Message::decode(&buf) {
+                if msg.session() == *session {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+thread_local! {
+    /// Peer address of the most recent inbound datagram. See `Link::last_sender`.
+    static LAST_SENDER: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
+}
+
+/// Orders candidates for racing.
+///
+/// IPv6 first, then IPv4, and non-advertisable entries dropped. The ordering is a *starting guess*
+/// only: the spec is explicit that "having IPv6" must never be treated as "IPv6 is better", since
+/// some carriers interconnect v6 worse than v4. What settles it is which path completes first —
+/// which is why the race exists and this function only decides who goes first.
+pub fn order_candidates(candidates: &[Candidate]) -> Vec<Candidate> {
+    let mut usable: Vec<Candidate> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.is_advertisable())
+        .collect();
+    usable.sort_by_key(|c| if c.addr.is_ipv6() { 0 } else { 1 });
+    usable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn loopback_pair() -> (UdpSocket, UdpSocket) {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn two_peers_punch_through_and_exchange_encrypted_data() {
+        // The end-to-end property this whole crate exists for: two independent sockets, a
+        // handshake, and a payload that arrives intact.
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+
+        let responder = thread::spawn(move || {
+            let link = Link::accept(sb, &id_b, Duration::from_secs(5)).expect("accept");
+            let got = link.recv(Duration::from_secs(5)).expect("recv").expect("payload");
+            link.send(b"pong-from-b").expect("reply");
+            (got, link.peer_addr())
+        });
+
+        let link_a = Link::connect(sa, addr_b, &id_a, Duration::from_secs(5)).expect("connect");
+        assert_eq!(link_a.state(), LinkState::Direct);
+        link_a.send(b"ping-from-a").expect("send");
+        let reply = link_a.recv(Duration::from_secs(5)).expect("recv").expect("reply");
+        assert_eq!(reply, b"pong-from-b");
+
+        let (from_b, observed_addr) = responder.join().unwrap();
+        assert_eq!(from_b, b"ping-from-a", "payload must survive the round trip unchanged");
+        assert!(observed_addr.ip().is_loopback(), "responder learned the peer from traffic");
+    }
+
+    #[test]
+    fn handshake_completes_and_rtt_is_measured() {
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let link =
+                Link::accept(sb, &Identity::generate(), Duration::from_secs(5)).expect("accept");
+            // Keep serving while the peer measures.
+            //
+            // This is not test scaffolding — it is how the engine is meant to be used. `Link` is
+            // **not self-driving**: keep-alives are answered inside `recv`, so a peer that has
+            // stopped reading has stopped answering, and the other side's round-trip measurement
+            // will time out. The SDK wraps this loop in a thread so callers never see it.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let _ = link.recv(Duration::from_millis(200));
+            }
+        });
+        let link = Link::connect(sa, addr_b, &Identity::generate(), Duration::from_secs(5))
+            .expect("connect");
+        let rtt = link.measure_rtt(Duration::from_secs(2)).expect("rtt");
+        assert!(rtt < Duration::from_secs(1), "loopback rtt should be tiny, got {rtt:?}");
+        assert!(link.metrics().rtt_ms.is_some());
+        assert!(!link.metrics().is_ipv6, "loopback v4");
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn connect_to_a_dead_address_gives_up_within_budget() {
+        // Nothing is listening on this port. The call must return within the budget rather than
+        // hang — a connection attempt that hangs is worse than one that fails, because the user
+        // cannot tell the difference between "slow" and "broken".
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead = "127.0.0.1:9".parse().unwrap();
+        let budget = Duration::from_millis(600);
+        let start = Instant::now();
+        let result = Link::connect(socket, dead, &Identity::generate(), budget);
+        assert!(matches!(result, Err(LinkError::NoPathWithinBudget)));
+        assert!(start.elapsed() < budget + Duration::from_millis(600), "must respect its budget");
+    }
+
+    #[test]
+    fn a_packet_from_a_different_session_does_not_open_a_link() {
+        // Stale traffic from an earlier attempt must not be mistaken for this one.
+        let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let foreign = SessionId::random();
+        thread::spawn(move || {
+            // The responder's socket sends a punch for a session the initiator never started.
+            let _ = sb.send_to(&Message::Punch { session: foreign }.encode(), addr_a);
+            thread::sleep(Duration::from_millis(400));
+        });
+        let result = Link::connect(sa, addr_b, &Identity::generate(),
+                                   Duration::from_millis(500));
+        assert!(matches!(result, Err(LinkError::NoPathWithinBudget)),
+                "a foreign session must not satisfy the punch phase");
+    }
+
+    #[test]
+    fn oversized_payload_is_rejected_at_the_caller() {
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let link = Link::accept(sb, &Identity::generate(), Duration::from_secs(5)).unwrap();
+            let _ = link.recv(Duration::from_millis(200));
+        });
+        let link = Link::connect(sa, addr_b, &Identity::generate(), Duration::from_secs(5)).unwrap();
+        let huge = vec![0u8; MAX_PAYLOAD + 100];
+        assert!(link.send(&huge).is_err(), "the engine must not silently fragment");
+        let _ = responder.join();
+    }
+
+    #[test]
+    fn candidates_are_ordered_v6_first_but_only_as_a_starting_guess() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let v4 = Candidate { addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 1) };
+        let v6 = Candidate { addr: SocketAddr::new(IpAddr::V6("2408:823c::5".parse().unwrap()), 1) };
+        let bogus = Candidate { addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1) };
+        let ordered = order_candidates(&[v4, v6, bogus]);
+        assert_eq!(ordered.len(), 2, "unadvertisable candidates are dropped");
+        assert!(ordered[0].addr.is_ipv6(), "v6 goes first");
+    }
+}

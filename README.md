@@ -65,18 +65,43 @@ closed is the tuning. See `PRIVACY.md` for what that tuning does and does not co
 
 | Path | What it is | License |
 |---|---|---|
-| `crates/nearlink-sdk` | The SDK shell: `Connect` / `OnStateChange` / `GetMetrics` and the semantics callers may rely on | Apache-2.0 |
+| `crates/nearlink-protocol` | The wire format: what two nodes say to each other, byte for byte. Public by design | Apache-2.0 |
+| `crates/nearlink-engine` | The connection engine: punch, handshake, encrypted link. The closed-core candidate | Apache-2.0 (to be relicensed on extraction) |
+| `crates/nearlink-sdk` | The public API: `connect` / `listen` / `on_state_change` / `metrics` | Apache-2.0 |
 | `crates/nearlink-mcp` | Local-only diagnosis API + MCP server, so any AI assistant can read and repair network state | Apache-2.0 |
 | `openapi.json` | The diagnosis/control API contract, written to be read by a model as much as by a code generator | Apache-2.0 |
 
-The closed-source engine and the relay service are **not** in this repository.
+The relay service is **not** in this repository.
 
 ## Status
 
-**Early.** The repository is being stood up; the SDK is an interface contract with the engine
-binding still to land, and the MCP server is a skeleton. This README describes the shape of the
-finished component, not a claim of current capability — anything not yet working is marked as
-such in the code.
+**The connection path works.** Two independent processes punch through, handshake, and exchange
+encrypted data — verified on both IPv4 and IPv6. The SDK's calls are real, not stubs.
+
+Try it:
+
+```bash
+cargo run --example punch_demo -- listen 21118              # terminal 1
+cargo run --example punch_demo -- connect 127.0.0.1:21118   # terminal 2
+```
+
+### What is not here yet
+
+Listed plainly, because a status section that reports only wins is marketing:
+
+- **NAT traversal is unverified.** The punch, handshake and encryption are exercised end to end —
+  but only on loopback, where there is no NAT to cross. The punching *strategy* (which candidate
+  first, how long to wait on each, when to give up on symmetric NAT) is exactly what loopback
+  cannot test. That is what the closed core is for, and it needs two machines behind different
+  NATs to prove.
+- **No signalling.** Finding a peer's candidate addresses is the signalling service's job, and it
+  does not exist here. Callers supply addresses directly.
+- **No relay.** When no direct path is found, the engine reports it and stops.
+- **No forward secrecy.** The handshake uses long-term keys, so a later key compromise would
+  decrypt previously recorded traffic. The standard fix needs a signature primitive that is not
+  available in this build environment's offline crate cache.
+- **No plugin system.** The pluggable-punching architecture (blueprint §4) is not started.
+- **No language bindings.** Python/Go SDKs do not exist.
 
 ## A note on what NearLink is for
 

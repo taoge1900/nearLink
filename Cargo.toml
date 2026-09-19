@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/nearlink-sdk", "crates/nearlink-mcp"]
+members = [
+    "crates/nearlink-protocol",
+    "crates/nearlink-engine",
+    "crates/nearlink-sdk",
+    "crates/nearlink-mcp",
+]
 
 [workspace.package]
 version = "0.1.0"

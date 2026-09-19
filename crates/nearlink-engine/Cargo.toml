@@ -1,0 +1,26 @@
+[package]
+name = "nearlink-engine"
+description = "NearLink connection engine — punching, handshake, encrypted link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# NOTE ON LAYERING — read before moving this crate.
+#
+# The blueprint splits NearLink into an open shell and a closed core: the punching engine ships as
+# a binary from `nearLink-core` (blueprint §6, "Open Core, Closed Heart"). This crate *is* that
+# core, living inside the open repository for now so that it can be built and tested in one
+# workspace. When it is extracted, the shell (`nearlink-sdk`) must keep working against a binary —
+# so nothing in this crate may be re-exported through the SDK's public API, and the SDK must go on
+# describing the engine as something it calls rather than something it contains.
+#
+# Everything the ecosystem is meant to be able to implement — the wire format — is in
+# `nearlink-protocol`, which is deliberately a separate crate for exactly this reason.
+
+[dependencies]
+nearlink-protocol = { path = "../nearlink-protocol" }
+aes-gcm = "0.10"
+curve25519-dalek = "4"
+rand = "0.8"
