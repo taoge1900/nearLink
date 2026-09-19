@@ -46,6 +46,34 @@ pub const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 /// stack emit a packet back on the same path, so the smallest thing that is recognisable will do.
 const PROBE: &[u8] = b"NEARLINK-PUNCH-V1";
 
+/// Whether an arriving datagram proves the peer is present on this path.
+///
+/// A probe is the obvious proof, and a handshake message is the other one. Accepting the handshake
+/// message is what prevents a deadlock that cost minutes of connection time in the field:
+///
+/// The moment either side opens its path it hands the socket to the handshake and **stops sending
+/// probes**. If this side only recognised probes, it would then never open — it would sit sending
+/// probes at a peer that is already past that phase, spend its whole budget, and retry. Measured:
+/// 11294 probes with no reply over 180 s, on the very socket where the peer was mid-handshake. The
+/// two ends only connected when their retries happened to land in the same phase, which is why
+/// establishment took 2-3 rounds and minutes instead of one round and seconds.
+///
+/// This does not weaken anything. A probe is unauthenticated by design — it exists only to make the
+/// peer's NAT open — and an off-path attacker able to forge a `Hello` could equally forge a probe.
+/// The handshake still authenticates the peer by signature before any session exists; a punched path
+/// is an association, not a trust decision.
+fn peer_is_present(datagram: &[u8]) -> bool {
+    if datagram == PROBE {
+        return true;
+    }
+    // `HelloAck` counts too: which of the two we happen to receive depends only on who opened
+    // first, and both mean the same thing here -- the peer is talking to us on this path.
+    matches!(
+        Message::decode(datagram),
+        Ok(Message::Hello { .. }) | Ok(Message::HelloAck { .. })
+    )
+}
+
 /// Published information about one side, exchanged out of band.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointSet {
@@ -251,7 +279,7 @@ impl PunchAttempt {
             }
 
             if let Ok((n, from)) = self.socket.recv_from(&mut buf) {
-                if n == PROBE.len() && &buf[..n] == PROBE {
+                if peer_is_present(&buf[..n]) {
                     // Arrival is the measurement. `from` is the peer address that works, and
                     // `local_addr` is which of our addresses received it — the live one.
                     let local = self.socket.local_addr().map_err(PunchError::Io)?;
@@ -439,6 +467,73 @@ mod tests {
         assert!(punched.probes >= 1);
         assert!(punched.mapping.is_none(), "no STUN was used for this IPv6-style attempt");
         reply.join().unwrap();
+    }
+
+    #[test]
+    fn a_peer_already_handshaking_opens_the_path_instead_of_deadlocking() {
+        // The regression this fix exists for. The peer here never answers a probe: it has already
+        // opened its own path and moved on to the handshake, so all it sends is a `Hello`. Before
+        // the fix this attempt spent its entire budget and failed while the peer was plainly
+        // reachable -- the one-sided-open deadlock seen in the field.
+        let responder = loopback();
+        let responder_addr = responder.local_addr().unwrap();
+        let hello = Message::Hello {
+            session: SessionId::random(),
+            ephemeral: [9u8; 32],
+            identity: [7u8; 32],
+            signature: [1u8; 64],
+        }
+        .encode();
+        let reply = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            // Deliberately never answer a probe: the peer here is already past that phase.
+            for _ in 0..60 {
+                if let Ok((_, from)) = responder.recv_from(&mut buf) {
+                    let _ = responder.send_to(&hello, from);
+                    break;
+                }
+            }
+        });
+
+        let socket = loopback();
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
+
+        let (punched, _socket) = attempt
+            .run(&exchange, Duration::from_secs(5))
+            .expect("a peer that is handshaking is present, so the path must open");
+        assert_eq!(punched.peer, responder_addr);
+        reply.join().unwrap();
+    }
+
+    #[test]
+    fn an_unrelated_datagram_does_not_open_the_path() {
+        // The other half of the contract: "something arrived" is not evidence. A stray datagram
+        // must not be mistaken for the peer, or the punch would report success on noise and the
+        // handshake would then fail for a reason that looks nothing like the real one.
+        let responder = loopback();
+        let responder_addr = responder.local_addr().unwrap();
+        let noise = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for _ in 0..40 {
+                if let Ok((_, from)) = responder.recv_from(&mut buf) {
+                    let _ = responder.send_to(b"not-a-nearlink-message", from);
+                    break;
+                }
+            }
+        });
+
+        let socket = loopback();
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
+
+        match attempt.run(&exchange, Duration::from_secs(2)) {
+            Err(PunchError::NoResponseWithinBudget { probes_sent, .. }) => {
+                assert!(probes_sent >= 1, "it must actually have probed");
+            }
+            other => panic!("noise must not open the path, got {other:?}"),
+        }
+        noise.join().unwrap();
     }
 
     #[test]
