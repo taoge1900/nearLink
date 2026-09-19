@@ -645,6 +645,25 @@ impl Connection {
         Ok(connection)
     }
 
+    /// The callers the signalling service has seen asking for us.
+    ///
+    /// This is the half of a connection the waiting end cannot work out by itself: it has to *send*
+    /// before anything can reach it, and only the service knows who to send to. Failures return an
+    /// empty list rather than an error: a rendezvous that cannot be reached means "nobody has called",
+    /// which is a normal state for a machine that has been sitting still, and treating it as a
+    /// failure would report an outage on every quiet minute.
+    fn pending_callers(server: SocketAddr, my_id: &str) -> Vec<SocketAddr> {
+        let Ok(mut client) = nearlink_signaling::Client::connect(server) else {
+            return Vec::new();
+        };
+        match client.pending(my_id) {
+            Ok(nearlink_signaling::Response::Pending { callers }) => {
+                callers.into_iter().flat_map(|r| r.candidates).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Registers where we can be reached and looks the peer up.
     ///
     /// Registering is part of a lookup rather than one-off setup: a registration expires, and "the
@@ -1203,7 +1222,30 @@ impl Connection {
                     return;
                 };
 
-                match nearlink_engine::Link::accept(socket, &identity.inner, budget) {
+                // Who has asked for us lately. Polled per round rather than once, because the
+                // caller may have arrived a moment ago and will give up long before the next
+                // registration refresh.
+                let callers = match signaling {
+                    Some(server) => Self::pending_callers(server, &peer_id),
+                    None => Vec::new(),
+                };
+                if !callers.is_empty() {
+                    println!(
+                        "[nearlink] {} caller(s) waiting; probing so their packets can reach us",
+                        callers.len()
+                    );
+                }
+
+                // A short accept round so a caller arriving mid-round is noticed within seconds; the
+                // handshake still completes inside the same call.
+                let round = budget.min(Duration::from_secs(5));
+
+                match nearlink_engine::Link::accept_with_probe(
+                    socket,
+                    &identity.inner,
+                    round,
+                    &callers,
+                ) {
                     Ok(link) => {
                         let shared = Arc::new(Mutex::new(link));
                         if Self::claim_direct(&worker_state, &worker_observer) {

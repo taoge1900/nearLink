@@ -43,6 +43,13 @@ use std::time::{Duration, Instant};
 /// a machine which was switched off is gone by the time anyone would try it.
 pub const REGISTRATION_TTL: Duration = Duration::from_secs(90);
 
+/// How long a note that "someone wants to reach you" stays worth acting on.
+///
+/// Short on purpose. The note exists to make one connection attempt happen, and the caller's own
+/// punch budget is measured in tens of seconds; a longer memory would have machines punching at
+/// addresses whose owner gave up long ago.
+pub const PENDING_TTL: Duration = Duration::from_secs(45);
+
 /// How long a single request/response exchange may take before the client gives up.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -88,6 +95,17 @@ pub enum Request {
         /// The peer being looked for.
         peer_id: String,
     },
+    /// "Who has been trying to reach me?"
+    ///
+    /// The controlled half of a connection cannot punch at somebody it has never heard of. It is
+    /// usually behind the same kind of NAT as the caller, and a machine that only waits receives
+    /// nothing: nothing it sends ever opens a mapping, so the caller's probes are dropped on
+    /// arrival. Both ends have to send, which means somebody has to tell the waiting end where to
+    /// send -- and the only party that knows is the one that saw the caller ask.
+    Pending {
+        /// Which peer is asking, i.e. the one being called.
+        peer_id: String,
+    },
 }
 
 /// A response from the server.
@@ -109,6 +127,15 @@ pub enum Response {
     /// answer, while an error means the service failed. Collapsing them would make an offline
     /// peer look like an outage.
     NotFound,
+    /// Peers that have recently asked for this one.
+    ///
+    /// A list rather than a single entry: an id can legitimately be called from more than one place
+    /// (a phone and a laptop, a retry after a network change), and choosing between them is the
+    /// callee's business, not the server's.
+    Pending {
+        /// The callers' registrations, most recent first.
+        callers: Vec<Registration>,
+    },
     /// The request could not be processed.
     Error {
         /// What went wrong.
@@ -122,6 +149,12 @@ pub enum Response {
 #[derive(Default)]
 pub struct Registry {
     peers: Mutex<HashMap<String, (Registration, Instant)>>,
+    /// Who has asked for whom, for [`Request::Pending`].
+    ///
+    /// Keyed by the *callee*, because that is the direction the question is asked in. Entries expire
+    /// with [`PENDING_TTL`]: a caller that gave up minutes ago must not keep a machine punching at a
+    /// stale address for ever.
+    wanted: Mutex<HashMap<String, Vec<(String, Instant)>>>,
 }
 
 impl Registry {
@@ -170,6 +203,40 @@ impl Registry {
         self.len() == 0
     }
 
+    /// Records that `caller` is trying to reach `callee`.
+    ///
+    /// Repeated lookups refresh rather than accumulate, so a caller retrying every second does not
+    /// turn into a growing list of the same caller.
+    pub fn note_intent(&self, caller: &str, callee: &str) {
+        let mut wanted = self.wanted.lock().unwrap();
+        let entry = wanted.entry(callee.to_owned()).or_default();
+        match entry.iter_mut().find(|(id, _)| id == caller) {
+            Some(existing) => existing.1 = Instant::now(),
+            None => entry.push((caller.to_owned(), Instant::now())),
+        }
+    }
+
+    /// The peers that have recently tried to reach `peer_id`, most recent first.
+    pub fn pending(&self, peer_id: &str) -> Vec<Registration> {
+        self.sweep();
+        let callers: Vec<String> = {
+            let mut wanted = self.wanted.lock().unwrap();
+            let now = Instant::now();
+            let entry = wanted.entry(peer_id.to_owned()).or_default();
+            entry.retain(|(_, seen)| now.duration_since(*seen) < PENDING_TTL);
+            // Most recent first: a machine that has just been called should punch at the newest
+            // caller, not wait its turn behind an older attempt.
+            let mut ordered = entry.clone();
+            ordered.sort_by(|a, b| b.1.cmp(&a.1));
+            ordered.into_iter().map(|(id, _)| id).collect()
+        };
+        let peers = self.peers.lock().unwrap();
+        callers
+            .into_iter()
+            .filter_map(|id| peers.get(&id).map(|(r, _)| r.clone()))
+            .collect()
+    }
+
     /// Removes expired registrations.
     fn sweep(&self) {
         let now = Instant::now();
@@ -196,7 +263,24 @@ impl Registry {
                 Some(registration) => Response::Peer { registration },
                 None => Response::NotFound,
             },
+            Request::Pending { peer_id } => Response::Pending {
+                callers: self.pending(&peer_id),
+            },
         }
+    }
+
+    /// Like [`Registry::handle`], but also told who is asking.
+    ///
+    /// A lookup is not anonymous: it is a statement that someone wants to reach someone, and the
+    /// machine being reached has to hear about it. The caller's identity comes from the registration
+    /// it made on the *same connection*, so it cannot be spoofed by a request field.
+    fn handle_from(&self, request: Request, caller: Option<&str>) -> Response {
+        if let (Request::Lookup { peer_id }, Some(caller)) = (&request, caller) {
+            if caller != peer_id {
+                self.note_intent(caller, peer_id);
+            }
+        }
+        self.handle(request)
     }
 }
 
@@ -234,13 +318,21 @@ fn handle_connection(stream: TcpStream, registry: &Registry) -> std::io::Result<
     // One request per line, one response per line. Line-delimited JSON rather than a length
     // prefix: a human can talk to this service with `nc`, which makes it debuggable at 3am and
     // makes the protocol self-documenting in a way a binary framing never is.
+    // Which peer registered on this connection. A lookup on the same connection is therefore
+    // attributable to them, and no request field can claim otherwise.
+    let mut registered_as: Option<String> = None;
     for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => registry.handle(request),
+            Ok(request) => {
+                if let Request::Register { registration } = &request {
+                    registered_as = Some(registration.peer_id.clone());
+                }
+                registry.handle_from(request, registered_as.as_deref())
+            }
             Err(e) => Response::Error { message: format!("malformed request: {e}") },
         };
         let mut encoded = serde_json::to_string(&response)
@@ -282,6 +374,11 @@ impl Client {
         self.exchange(&Request::Lookup { peer_id: peer_id.to_string() })
     }
 
+    /// Asks who has recently tried to reach this peer.
+    pub fn pending(&mut self, peer_id: &str) -> std::io::Result<Response> {
+        self.exchange(&Request::Pending { peer_id: peer_id.to_string() })
+    }
+
     fn exchange(&mut self, request: &Request) -> std::io::Result<Response> {
         let mut line = serde_json::to_string(request)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -299,6 +396,84 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_tells_the_called_peer_who_is_calling() {
+        // The whole point of the notification: the machine being called has to learn where the
+        // caller is, because it cannot punch at somebody it has never heard of, and a machine that
+        // only waits behind a NAT receives nothing at all.
+        let registry = Registry::new();
+        registry.register(registration("callee"));
+        registry.register(registration("caller"));
+
+        assert!(registry.pending("callee").is_empty(), "nobody has called yet");
+
+        // A lookup attributed to the caller is what the connection loop passes in.
+        let response = registry.handle_from(
+            Request::Lookup { peer_id: "callee".into() },
+            Some("caller"),
+        );
+        assert!(matches!(response, Response::Peer { .. }));
+
+        let callers = registry.pending("callee");
+        assert_eq!(callers.len(), 1);
+        assert_eq!(callers[0].peer_id, "caller");
+        assert_eq!(callers[0].candidates, vec![addr(40000)], "with coordinates to punch at");
+
+        // And it is directional: the caller has not been called by anyone.
+        assert!(registry.pending("caller").is_empty());
+    }
+
+    #[test]
+    fn repeated_lookups_do_not_pile_up() {
+        // A caller retrying every second is one caller, not sixty. Otherwise the callee would spend
+        // its punch budget on duplicates of the same address.
+        let registry = Registry::new();
+        registry.register(registration("callee"));
+        registry.register(registration("caller"));
+        for _ in 0..10 {
+            registry.handle_from(Request::Lookup { peer_id: "callee".into() }, Some("caller"));
+        }
+        assert_eq!(registry.pending("callee").len(), 1);
+    }
+
+    #[test]
+    fn a_pending_caller_that_is_gone_is_not_reported() {
+        // Coordinates are only useful if the peer is still there to use them; a caller that went
+        // away must not leave the callee punching at a dead address.
+        let registry = Registry::new();
+        registry.register(registration("callee"));
+        registry.register(registration("caller"));
+        registry.handle_from(Request::Lookup { peer_id: "callee".into() }, Some("caller"));
+        assert_eq!(registry.pending("callee").len(), 1);
+
+        // Expire the caller only, by heartbeating the callee and letting the caller fall out of the
+        // registry's sweep. The sweep keys off a TTL, so the test drives it directly instead of
+        // sleeping for 90 seconds.
+        registry.peers.lock().unwrap().remove("caller");
+        assert!(registry.pending("callee").is_empty());
+    }
+
+    #[test]
+    fn a_lookup_by_a_connection_that_never_registered_notes_nothing() {
+        // Nothing to attribute the lookup to, and inventing a caller would be worse than missing a
+        // notification: the callee would punch at an address nobody gave it.
+        let registry = Registry::new();
+        registry.register(registration("callee"));
+        registry.handle_from(Request::Lookup { peer_id: "callee".into() }, None);
+        assert!(registry.pending("callee").is_empty());
+    }
+
+    #[test]
+    fn a_peer_looking_itself_up_does_not_notify_itself() {
+        // Registering and then looking oneself up is what a peer does to learn its own public
+        // coordinates; treating that as "someone is calling me" would have it punch at itself.
+        let registry = Registry::new();
+        registry.register(registration("self"));
+        registry.handle_from(Request::Lookup { peer_id: "self".into() }, Some("self"));
+        assert!(registry.pending("self").is_empty());
+    }
+
 
     fn addr(port: u16) -> SocketAddr {
         format!("127.0.0.1:{port}").parse().unwrap()

@@ -398,6 +398,26 @@ impl Link {
     /// network the address a peer appears to come from is precisely what we cannot know in
     /// advance — NAT is the whole reason this engine exists.
     pub fn accept(socket: UdpSocket, identity: &Identity, budget: Duration) -> Result<Self, LinkError> {
+        Self::accept_with_probe(socket, identity, budget, &[])
+    }
+
+    /// Accepts a link, **also probing** the given peers so that they can reach us.
+    ///
+    /// The probe list is what makes the product's shape work behind a NAT. The machine being
+    /// controlled has nothing to answer until something arrives, and if it only waits, nothing ever
+    /// does: nothing it sends opens a mapping, so the caller's probes are dropped at its NAT --
+    /// measured with a sniffer that saw zero packets while the other end transmitted hard for twenty
+    /// seconds. Punching needs both ends to send, and this end cannot know where to send until
+    /// somebody tells it, which is what the signalling service's `Pending` answer is for.
+    ///
+    /// It is the *same socket* that probes and that accepts: a mapping belongs to a source port, so
+    /// probing from a second socket would open a hole nothing else can use.
+    pub fn accept_with_probe(
+        socket: UdpSocket,
+        identity: &Identity,
+        budget: Duration,
+        probe_targets: &[SocketAddr],
+    ) -> Result<Self, LinkError> {
         socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
         let deadline = Instant::now() + budget;
 
@@ -410,9 +430,18 @@ impl Link {
         // budget for a message it had already received and thrown away. The symptom was "handshake
         // failed: no direct path" on a path that was demonstrably open.
         let mut arrived_hello: Option<([u8; PUBLIC_KEY_LEN], [u8; IDENTITY_KEY_LEN], [u8; SIGNATURE_LEN])> = None;
+        // Our own probe session: it only has to be recognisable as a punch. A peer's plugin accepts
+        // a probe carrying anyone's session, because two ends that both punch choose theirs
+        // independently.
+        let probe_session = SessionId::random();
         let (peer, session) = loop {
             if Instant::now() >= deadline {
                 return Err(LinkError::NoPathWithinBudget);
+            }
+            // Sent before every read: the read blocks for the probe interval, so this is one round
+            // of probes per interval -- the same cadence the punch itself uses.
+            for target in probe_targets {
+                let _ = socket.send_to(&Message::Punch { session: probe_session }.encode(), *target);
             }
             match Self::recv_message(&socket, None)? {
                 Some(Message::Punch { session }) => {
@@ -1006,6 +1035,48 @@ mod tests {
             .expect("the payload that arrived during the probe must still be delivered");
         assert_eq!(got, b"sent-during-probe");
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn an_accepting_end_probes_the_peers_it_was_told_about() {
+        // The property a NAT'd product path rests on: the machine being controlled must *send*
+        // before anything can reach it, because nothing it sends means no mapping means its NAT
+        // drops the caller's probes. It cannot know where to send by itself, so the probes go to the
+        // peers the signalling service named -- and they must go out from the accepting socket,
+        // since a mapping belongs to a source port.
+        //
+        // Loopback has no NAT, so what is asserted here is the half that is testable: the probes are
+        // actually sent, and the same call still completes a handshake. That the probes open a real
+        // mapping was verified on two machines, with a sniffer showing zero packets arriving before
+        // this change.
+        let (sa, sb) = loopback_pair();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pk_a = id_a.public_key();
+        let pk_b = id_b.public_key();
+
+        let accepting = thread::spawn(move || {
+            Link::accept_with_probe(sb, &id_b, Duration::from_secs(4), &[addr_a])
+        });
+
+        // A must see B's probe before it does anything itself. B was given A's address and nothing
+        // else, so a probe arriving proves the direction.
+        sa.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = [0u8; 512];
+        let (n, from) = sa.recv_from(&mut buf).expect("the accepting end must probe us");
+        assert_eq!(from, addr_b, "the probe must come from the accepting socket");
+        assert!(
+            matches!(Message::decode(&buf[..n]), Ok(Message::Punch { .. })),
+            "the probe must be a punch, not something else"
+        );
+
+        let link = Link::handshake(sa, addr_b, &id_a, Duration::from_secs(4), SessionId::random())
+            .expect("the handshake must still complete");
+        let accepted = accepting.join().unwrap().expect("accept must complete");
+        assert_eq!(link.peer_identity(), pk_b);
+        assert_eq!(accepted.peer_identity(), pk_a);
     }
 
     #[test]
