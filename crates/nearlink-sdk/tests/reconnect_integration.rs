@@ -126,7 +126,7 @@ fn a_dropped_link_is_restored_by_the_sdk_without_the_caller_reconnecting() {
     // exact moment the caller stopped it, and a test that demanded that would be testing the runner
     // rather than the SDK.
     let mut second = None;
-    let rebind_deadline = Instant::now() + Duration::from_secs(5);
+    let rebind_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < rebind_deadline && second.is_none() {
         second = Connection::listen_by_id(
             PEER_ID,

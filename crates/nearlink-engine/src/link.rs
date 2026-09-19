@@ -398,7 +398,7 @@ impl Link {
     /// network the address a peer appears to come from is precisely what we cannot know in
     /// advance — NAT is the whole reason this engine exists.
     pub fn accept(socket: UdpSocket, identity: &Identity, budget: Duration) -> Result<Self, LinkError> {
-        Self::accept_with_probe(socket, identity, budget, &[])
+        Self::accept_with_probe(socket, identity, budget, &[], &|| false)
     }
 
     /// Accepts a link, **also probing** the given peers so that they can reach us.
@@ -412,11 +412,17 @@ impl Link {
     ///
     /// It is the *same socket* that probes and that accepts: a mapping belongs to a source port, so
     /// probing from a second socket would open a hole nothing else can use.
+    /// `should_stop` is checked on every read timeout, so a caller asking to shut down releases the
+    /// socket within one probe interval rather than at the end of the round. That matters more than it
+    /// sounds: the socket holds the port, and the next thing that usually happens is that the same
+    /// port is bound again -- by the same program restarting. A slow release turns a restart into
+    /// "address in use", which reads as a network fault rather than a shutdown that had not finished.
     pub fn accept_with_probe(
         socket: UdpSocket,
         identity: &Identity,
         budget: Duration,
         probe_targets: &[SocketAddr],
+        should_stop: &dyn Fn() -> bool,
     ) -> Result<Self, LinkError> {
         socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
         let deadline = Instant::now() + budget;
@@ -435,7 +441,10 @@ impl Link {
         // independently.
         let probe_session = SessionId::random();
         let (peer, session) = loop {
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || should_stop() {
+                // A shutdown is reported as "no path within the budget" because that is what the
+                // caller did: stopped waiting. The caller knows it asked to stop, and checking that
+                // before recording an error is what keeps a shutdown from being logged as a failure.
                 return Err(LinkError::NoPathWithinBudget);
             }
             // Sent before every read: the read blocks for the probe interval, so this is one round
@@ -1058,7 +1067,7 @@ mod tests {
         let pk_b = id_b.public_key();
 
         let accepting = thread::spawn(move || {
-            Link::accept_with_probe(sb, &id_b, Duration::from_secs(4), &[addr_a])
+            Link::accept_with_probe(sb, &id_b, Duration::from_secs(4), &[addr_a], &|| false)
         });
 
         // A must see B's probe before it does anything itself. B was given A's address and nothing

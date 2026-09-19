@@ -1252,11 +1252,16 @@ impl Connection {
                 // handshake still completes inside the same call.
                 let round = budget.min(Duration::from_secs(5));
 
+                // The stop flag is passed down so a shutdown releases the port within a probe
+                // interval: the same port is usually bound again immediately, by the same program
+                // restarting, and a slow release becomes "address in use".
+                let stopping = worker_stopped.clone();
                 match nearlink_engine::Link::accept_with_probe(
                     socket,
                     &identity.inner,
                     round,
                     &callers,
+                    &move || stopping.load(Ordering::SeqCst),
                 ) {
                     Ok(link) => {
                         let shared = Arc::new(Mutex::new(link));
@@ -1267,6 +1272,17 @@ impl Connection {
                         // Hold the link until it dies. The application reads it -- that is the
                         // documented contract, and a link nobody reads stops answering -- so this
                         // thread only watches for the moment to re-arm.
+                        // Watching a link is part of *managing* it, so it belongs to the
+                        // reconnect policy. With reconnection switched off this end does not manage
+                        // the link at all: it hands it over and stops re-arming. Watching anyway
+                        // would tear down a healthy session -- a peer that has simply not answered a
+                        // probe gets declared dead -- and there would be nothing to replace it with,
+                        // which is worse than not watching. Found as a flake in the integration test,
+                        // whose caller never reads and so never answers a ping.
+                        if policy.attempts == 0 {
+                            return;
+                        }
+
                         // Checked in slices rather than in one long call: `stop` must release the
                         // socket promptly, and a single probe that sleeps the whole interval would
                         // hold it for that long after the caller asked for shutdown.

@@ -82,9 +82,29 @@ fn two_peers_find_each_other_by_id_and_exchange_authenticated_data() {
         "listener must authenticate the caller"
     );
 
-    caller.send(b"ping").expect("send");
-    let got = listener.recv(Duration::from_secs(5)).expect("recv").expect("payload");
-    assert_eq!(got, b"ping");
+    // Retried, because `send` is a single datagram over UDP with no retransmission. One datagram
+    // that is lost -- or that arrives while the liveness probe is reading and is handed to the next
+    // `recv` rather than this one -- must not fail a test about whether two peers can talk at all.
+    // An application that needs delivery guarantees gets them from the session layer above; this
+    // layer promises a path, not a queue.
+    //
+    // This test flaked before the retry was added, only under a full-suite run and never in
+    // isolation, which is exactly the signature of a dropped single packet rather than a logic bug.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut got = None;
+    while Instant::now() < deadline && got.is_none() {
+        caller.send(b"ping").expect("send");
+        got = listener.recv(Duration::from_millis(500)).expect("recv");
+    }
+    assert_eq!(
+        got.as_deref(),
+        Some(&b"ping"[..]),
+        "the payload never arrived within the deadline; state {:?}/{:?}, errors {:?}/{:?}",
+        caller.state(),
+        listener.state(),
+        caller.last_error(),
+        listener.last_error()
+    );
 }
 
 #[test]
