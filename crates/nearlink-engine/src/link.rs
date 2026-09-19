@@ -22,6 +22,7 @@
 use crate::crypto::{CryptoError, EphemeralKey, Identity, SessionKey};
 use nearlink_protocol::{
     Candidate, HandshakeRole, Message, SessionId, IDENTITY_KEY_LEN, MAX_PAYLOAD,
+    PUBLIC_KEY_LEN, SIGNATURE_LEN,
 };
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -305,14 +306,28 @@ impl Link {
         let deadline = Instant::now() + budget;
 
         // Phase 1: wait for a probe, and answer it. Answering is what opens *our* side of the hole.
+        //
+        // An arriving `Hello` is kept, not just acknowledged. An earlier version matched `Punch`
+        // and `Hello` in one arm and then waited for the Hello again in phase 2 -- but the peer
+        // sends it once, so whenever the initiator had already opened the path (which is the normal
+        // case: it punches, then handshakes immediately) the responder would wait out its entire
+        // budget for a message it had already received and thrown away. The symptom was "handshake
+        // failed: no direct path" on a path that was demonstrably open.
+        let mut arrived_hello: Option<([u8; PUBLIC_KEY_LEN], [u8; IDENTITY_KEY_LEN], [u8; SIGNATURE_LEN])> = None;
         let (peer, session) = loop {
             if Instant::now() >= deadline {
                 return Err(LinkError::NoPathWithinBudget);
             }
             match Self::recv_message(&socket, None)? {
-                Some(Message::Punch { session }) | Some(Message::Hello { session, .. }) => {
+                Some(Message::Punch { session }) => {
                     let from = Self::last_sender().ok_or(LinkError::NoPathWithinBudget)?;
                     socket.send_to(&Message::PunchAck { session }.encode(), from)?;
+                    break (from, session);
+                }
+                Some(Message::Hello { session, ephemeral, identity, signature }) => {
+                    let from = Self::last_sender().ok_or(LinkError::NoPathWithinBudget)?;
+                    socket.send_to(&Message::PunchAck { session }.encode(), from)?;
+                    arrived_hello = Some((ephemeral, identity, signature));
                     break (from, session);
                 }
                 _ => continue,
@@ -320,17 +335,30 @@ impl Link {
         };
 
         // Phase 2: complete the handshake, verifying the initiator's signature before we commit
-        // anything to it.
+        // anything to it. A Hello that already arrived in phase 1 is processed first.
         let ephemeral = EphemeralKey::generate();
         let mut established = None;
+        let mut pending = arrived_hello;
         while Instant::now() < deadline {
-            match Self::recv_message(&socket, Some(session)) {
-                Ok(Some(Message::Hello {
-                    ephemeral: their_ephemeral,
-                    identity: their_identity,
-                    signature: their_signature,
-                    ..
-                })) => {
+            let ready = match pending.take() {
+                Some((e, i, sig)) => Some((e, i, sig)),
+                None => match Self::recv_message(&socket, Some(session)) {
+                    Ok(Some(Message::Hello {
+                        ephemeral: their_ephemeral,
+                        identity: their_identity,
+                        signature: their_signature,
+                        ..
+                    })) => Some((their_ephemeral, their_identity, their_signature)),
+                    Ok(Some(Message::Punch { .. })) => {
+                        socket.send_to(&Message::PunchAck { session }.encode(), peer)?;
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            if let Some((their_ephemeral, their_identity, their_signature)) = ready {
+                {
                     if !Identity::verify_handshake(
                         &their_identity,
                         HandshakeRole::Initiator,
@@ -361,11 +389,6 @@ impl Link {
                     established = Some((shared.derive_session_key(&session), their_identity));
                     break;
                 }
-                Ok(Some(Message::Punch { .. })) => {
-                    socket.send_to(&Message::PunchAck { session }.encode(), peer)?;
-                }
-                Ok(_) => {}
-                Err(e) => return Err(e.into()),
             }
         }
         let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
@@ -764,6 +787,52 @@ mod tests {
         let huge = vec![0u8; MAX_PAYLOAD + 100];
         assert!(link.send(&huge).is_err(), "the engine must not silently fragment");
         let _ = responder.join();
+    }
+
+    #[test]
+    fn accept_completes_when_the_initiator_opens_with_a_hello() {
+        // Regression: the initiator in this project punches first and then handshakes immediately,
+        // so the responder's *first* inbound packet is often a Hello rather than a Punch. An earlier
+        // `accept` acknowledged that Hello and then waited for a second one that never came, and the
+        // run reported "handshake failed: no direct path" on a path that was demonstrably open --
+        // for as long as the budget lasted, on every reconnect.
+        //
+        // This test drives the responder with a Hello as its very first packet and requires the link
+        // to come up.
+        let (responder_sock, initiator_sock) = loopback_pair();
+        let responder_addr = responder_sock.local_addr().unwrap();
+        let identity_r = Identity::generate();
+        let identity_i = Identity::generate();
+        // Capture what we compare against before the identity moves into the responder thread.
+        let expected_r = identity_r.public_key();
+        let expected_i = identity_i.public_key();
+
+        let responder = thread::spawn(move || {
+            Link::accept(responder_sock, &identity_r, Duration::from_secs(5))
+        });
+
+        // The initiator: punch once (to open the path, as PunchAttempt does), then handshake.
+        let session = SessionId::random();
+        initiator_sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut buf = [0u8; 512];
+        for _ in 0..20 {
+            let _ = initiator_sock.send_to(&Message::Punch { session }.encode(), responder_addr);
+            if initiator_sock.recv_from(&mut buf).is_ok() {
+                break;
+            }
+        }
+        let link_i = Link::handshake(
+            initiator_sock,
+            responder_addr,
+            &identity_i,
+            Duration::from_secs(5),
+            session,
+        )
+        .expect("initiator should complete against a responder that handles a first-packet Hello");
+
+        let link_r = responder.join().unwrap().expect("responder must complete");
+        assert_eq!(link_i.peer_identity(), expected_r, "initiator authenticated the responder");
+        assert_eq!(link_r.peer_identity(), expected_i, "responder authenticated the initiator");
     }
 
     #[test]

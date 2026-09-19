@@ -108,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match attempt.run(&exchange, budget) {
-        Ok(punched) => {
+        Ok((punched, _socket)) => {
             println!(
                 "PATH OPEN after {:?} ({} probes)",
                 punched.elapsed, punched.probes

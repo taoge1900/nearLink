@@ -443,26 +443,19 @@ impl Connection {
             };
 
             match attempt.run(exchange, budget) {
-                Ok(punched) => {
-                    // The handshake runs on a socket borrowed from the same attempt, so the mapping
-                    // that was just opened is the one carrying the session. Using a different socket
-                    // would hand the peer a hole leading nowhere.
-                    let link = {
-                        let sock = match std::net::UdpSocket::bind(punched.local).or_else(|_| {
-                            // The attempt's socket is owned by it; re-binding the same port is not
-                            // always permitted, so fall back to a connected socket to the peer when
-                            // the original cannot be recovered.
-                            std::net::UdpSocket::bind("0.0.0.0:0")
-                        }) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                *worker_error.lock().unwrap() = Some(format!("handshake socket: {e}"));
-                                Self::transition_if_still_punching(&worker_state, &worker_observer, LinkState::Disconnected);
-                                return;
-                            }
-                        };
-                        nearlink_engine::Link::handshake(sock, punched.peer, &identity.inner, budget, session)
-                    };
+                Ok((punched, socket)) => {
+                    // The handshake runs on **the socket that opened the path**, which the engine
+                    // hands back for exactly this reason. Binding a fresh socket here (as an earlier
+                    // version of this code did) talks into a hole that is not there: the punch
+                    // succeeds, the handshake times out, and the failure is reported as "no direct
+                    // path" while the path was in fact open.
+                    let link = nearlink_engine::Link::handshake(
+                        socket,
+                        punched.peer,
+                        &identity.inner,
+                        budget,
+                        session,
+                    );
                     match link {
                         Ok(link) => {
                             if Self::claim_direct(&worker_state, &worker_observer) {

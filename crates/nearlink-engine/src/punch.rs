@@ -211,7 +211,18 @@ impl PunchAttempt {
     }
 
     /// Exchanges addresses and punches until something arrives or the budget runs out.
-    pub fn run(mut self, exchange: &dyn Exchange, budget: Duration) -> Result<Punched, PunchError> {
+    /// Runs the attempt and **returns its socket alongside the result**.
+    ///
+    /// Handing the socket back is not a convenience. The path that was just opened belongs to this
+    /// socket — its NAT mapping, its firewall state, its source port. A handshake performed on any
+    /// other socket talks into a hole that is not there, and the failure reads as "no direct path"
+    /// even though the punch itself succeeded. That exact mistake was made once already in this
+    /// project; the signature now makes it impossible.
+    pub fn run(
+        mut self,
+        exchange: &dyn Exchange,
+        budget: Duration,
+    ) -> Result<(Punched, UdpSocket), PunchError> {
         let started = Instant::now();
         let deadline = started + budget;
 
@@ -244,13 +255,14 @@ impl PunchAttempt {
                     // Arrival is the measurement. `from` is the peer address that works, and
                     // `local_addr` is which of our addresses received it — the live one.
                     let local = self.socket.local_addr().map_err(PunchError::Io)?;
-                    return Ok(Punched {
+                    let punched = Punched {
                         peer: from,
                         local,
                         mapping: self.binding.as_ref().and_then(|b| b.mapping()),
                         elapsed: started.elapsed(),
                         probes,
-                    });
+                    };
+                    return Ok((punched, self.socket));
                 }
             }
 
@@ -421,7 +433,7 @@ mod tests {
         let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
 
-        let punched = attempt.run(&exchange, Duration::from_secs(3)).expect("path should open");
+        let (punched, _socket) = attempt.run(&exchange, Duration::from_secs(3)).expect("path should open");
         assert_eq!(punched.peer, responder_addr);
         assert_eq!(punched.local, local, "the live address is the one that received the answer");
         assert!(punched.probes >= 1);
