@@ -261,14 +261,27 @@ impl Link {
         socket.send_to(&hello, peer)?;
 
         let mut established = None;
+        // Which session the link ends up using. Normally our own; if the peer's attempt wins the
+        // arbitration below, it becomes theirs.
+        let mut link_session = session;
         while Instant::now() < deadline && established.is_none() {
-            match Self::recv_message(&socket, Some(session)) {
+            // Read unfiltered on purpose. The peer's `Hello` carries *its* session, not ours, so a
+            // read filtered to our session would discard exactly the packet the arbitration below
+            // needs. The protection that filter provided is kept where it actually matters: the
+            // `HelloAck` arm requires the ack to name our session, and the signature is bound to
+            // that session, so a stale ack from an earlier attempt cannot pass either check.
+            match Self::recv_message(&socket, None) {
                 Ok(Some(Message::HelloAck {
+                    session: their_session,
                     ephemeral: their_ephemeral,
                     identity: their_identity,
                     signature: their_signature,
-                    ..
                 })) => {
+                    if their_session != session {
+                        // An ack belonging to some other attempt: ignore it rather than letting it
+                        // fail the attempt that is still in progress.
+                        continue;
+                    }
                     if !Identity::verify_handshake(
                         &their_identity,
                         HandshakeRole::Responder,
@@ -282,6 +295,65 @@ impl Link {
                         .diffie_hellman(&their_ephemeral)
                         .ok_or(LinkError::UnacceptablePeerKey)?;
                     established = Some((shared.derive_session_key(&session), their_identity));
+                }
+                Ok(Some(Message::Hello {
+                    session: their_session,
+                    ephemeral: their_ephemeral,
+                    identity: their_identity,
+                    signature: their_signature,
+                })) => {
+                    // Both ends are initiating, which happens when one side's accept times out and
+                    // it flips to initiator while the other is still initiating. They must converge,
+                    // and they must converge on the *same* session, because the session id is an
+                    // input to the key derivation -- two sides that each keep their own would agree
+                    // on nothing and the link would silently fail to decrypt.
+                    //
+                    // So exactly one attempt is chosen, by a comparison both sides can compute and
+                    // both compute the same way: the smaller (session, identity) pair wins. The
+                    // identity is in the tuple so that a session-id collision is still decided
+                    // rather than leaving both sides waiting forever; the two identities differ by
+                    // construction.
+                    let their_ticket = (their_session.0, their_identity);
+                    let our_ticket = (session.0, identity.public_key());
+                    if their_ticket < our_ticket {
+                        // Theirs won, so we answer it exactly as a responder would.
+                        if !Identity::verify_handshake(
+                            &their_identity,
+                            HandshakeRole::Initiator,
+                            &their_session,
+                            &their_ephemeral,
+                            &their_signature,
+                        ) {
+                            return Err(LinkError::Crypto(CryptoError::BadSignature));
+                        }
+                        // A fresh ephemeral rather than the one used for our own Hello: one
+                        // ephemeral per handshake keeps the two attempts from sharing key material.
+                        let answering = EphemeralKey::generate();
+                        let shared = answering
+                            .diffie_hellman(&their_ephemeral)
+                            .ok_or(LinkError::UnacceptablePeerKey)?;
+                        let signature = identity.sign_handshake(
+                            HandshakeRole::Responder,
+                            &their_session,
+                            &answering.public_key(),
+                        );
+                        socket.send_to(
+                            &Message::HelloAck {
+                                session: their_session,
+                                ephemeral: answering.public_key(),
+                                identity: identity.public_key(),
+                                signature,
+                            }
+                            .encode(),
+                            peer,
+                        )?;
+                        link_session = their_session;
+                        established =
+                            Some((shared.derive_session_key(&their_session), their_identity));
+                    }
+                    // Otherwise our own attempt won, and the peer is running this same comparison:
+                    // it will answer our Hello, so keep waiting for that HelloAck rather than
+                    // acting on this one.
                 }
                 Ok(Some(Message::Punch { .. })) => {
                     // Keep the mapping alive: a NAT that has not yet seen return traffic is within
@@ -308,7 +380,7 @@ impl Link {
             }
         }
         let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
-        Ok(Self::new(socket, peer, session, key, peer_identity))
+        Ok(Self::new(socket, peer, link_session, key, peer_identity))
     }
 
     /// Accepts a link from whoever reaches this socket first.
@@ -803,6 +875,55 @@ mod tests {
             accepted.peer_identity(),
             initiator_pk,
             "the responder must hold the initiator's identity"
+        );
+    }
+
+    #[test]
+    fn two_initiators_converge_on_one_session_and_can_therefore_decrypt() {
+        // The gap this closes. Both ends can end up initiating -- typically after one side's accept
+        // timed out and it flipped while the other was still initiating -- and before the
+        // arbitration they would each wait for a HelloAck the other never sent, until both budgets
+        // expired. A connection still happened, eventually, but only by retrying until the phases
+        // happened to line up.
+        //
+        // Linking is not enough to assert: the session id feeds the key derivation, so two ends that
+        // each kept their own session would both "succeed" and then fail to decrypt anything. The
+        // assertion that matters is an actual encrypted round trip.
+        let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let pk_a = id_a.public_key();
+        let pk_b = id_b.public_key();
+
+        // Both sides initiate, with independently chosen session ids: neither knows the other's, so
+        // the winner has to be decided by the comparison, not by who asked first.
+        let a = thread::spawn(move || {
+            Link::handshake(sa, addr_b, &id_a, Duration::from_secs(5), SessionId::random())
+        });
+        let b = thread::spawn(move || {
+            Link::handshake(sb, addr_a, &id_b, Duration::from_secs(5), SessionId::random())
+        });
+
+        let link_a = a.join().unwrap().expect("both initiators must converge");
+        let link_b = b.join().unwrap().expect("both initiators must converge");
+        assert_eq!(link_a.peer_identity(), pk_b);
+        assert_eq!(link_b.peer_identity(), pk_a);
+
+        // The decisive check: same session, therefore same key, therefore the peer can read it.
+        link_a.send(b"both-initiated").expect("send");
+        let mut received = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received.is_none() {
+            received = link_b.recv(Duration::from_millis(200)).expect("recv");
+        }
+        assert_eq!(
+            received.as_deref(),
+            Some(&b"both-initiated"[..]),
+            "the two ends must have derived the same key, which requires the same session"
         );
     }
 
