@@ -41,6 +41,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `nearlink-signal` binary because the machine that can be reached from outside is sometimes
     // only permitted to receive on the program that has already been allowed through its firewall --
     // and a test that cannot start its own rendezvous ends up measuring the firewall instead.
+    // `sniff` prints every datagram that arrives on a port, with its source and first bytes. It
+    // exists because "the punch timed out" has two very different causes -- nothing arriving, or
+    // arriving and not being answered -- and they are indistinguishable from the outside. Running
+    // it as this binary matters: a diagnostic listener under a program name no firewall rule covers
+    // would be blocked, and the block would read as "nothing arrives", which is one of the two
+    // answers it is supposed to distinguish.
+    if args.first().map(String::as_str) == Some("sniff") {
+        let port: u16 = args[1].parse()?;
+        let sock = std::net::UdpSocket::bind(SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            port,
+        ))?;
+        println!("[{}] sniffing udp {port}", stamp());
+        let mut buf = [0u8; 2048];
+        loop {
+            match sock.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let head: String =
+                        buf[..n.min(24)].iter().map(|b| format!("{b:02x}")).collect();
+                    println!("[{}] {n} bytes from {from}: {head}", stamp());
+                }
+                Err(e) => println!("[{}] recv error: {e}", stamp()),
+            }
+        }
+    }
+
     // Checked before `role` is bound, because the arity check below would otherwise reject it: the
     // rendezvous needs one argument, not six.
     if args.first().map(String::as_str) == Some("serve") {
@@ -85,6 +111,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The subject of this program. `forever` because the controlled machine is expected to sit
         // still for days and a session that stops recovering after N drops is not usable.
         reconnect: ReconnectPolicy::forever(),
+        // Optional seventh argument: pin the source address. Required on this host, which holds
+        // three global IPv6 addresses and lets the OS choose among them otherwise -- see
+        // `ConnectOptions::local_addr`.
+        local_addr: std::env::args().nth(7).and_then(|a| a.parse().ok()),
     };
 
     let conn = match role.as_str() {
@@ -94,7 +124,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // network rather than at the argument.
         "peer" => Connection::listen_by_id(&my_id, signal, &identity, local_port, options)?,
         "caller" => {
-            Connection::connect_by_id(&my_id, &peer_id, signal, &identity, local_port, options)?
+            // Retried while the peer is simply not registered yet. `PeerOffline` there means "not
+            // yet" rather than "never": the other machine may still be booting, and a caller that
+            // gave up the moment the far end was mid-startup would be unusable -- as would a test
+            // that depended on which side was launched first.
+            let give_up = Instant::now() + Duration::from_secs(180);
+            loop {
+                match Connection::connect_by_id(
+                    &my_id,
+                    &peer_id,
+                    signal,
+                    &identity,
+                    local_port,
+                    options.clone(),
+                ) {
+                    Ok(c) => break c,
+                    Err(Error::PeerOffline) if Instant::now() < give_up => {
+                        say!("peer not registered yet; retrying");
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         other => {
             eprintln!("role must be caller or peer, got {other}");

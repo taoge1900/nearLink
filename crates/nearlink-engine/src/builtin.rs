@@ -77,8 +77,30 @@ impl PunchPlugin for UdpPunchPlugin {
                     // probe reached us before our ack did is already evidence enough, and the
                     // handshake that follows is the real proof of a usable path anyway.
                     if let Ok(message) = Message::decode(&payload) {
-                        if message.session() == ctx.session {
-                            return PluginOutput::Produced(from);
+                        match message {
+                            m if m.session() == ctx.session => {
+                                return PluginOutput::Produced(from)
+                            }
+                            // The peer's own probe, carrying *its* session.
+                            //
+                            // This arm is the difference between a path that opens and one that
+                            // times out on both machines at once. Hole punching requires both ends
+                            // to be satisfied, and two ends that both punch choose their session ids
+                            // independently -- so waiting for our own id to come back means neither
+                            // recognises the other, and each reports "no response" while the other's
+                            // probes arrive the whole time.
+                            //
+                            // A peer's probe is as much proof as an ack: they are there, and this
+                            // path reaches them. Answering it lets them see the same, which is why
+                            // the ack is sent even though our own return below does not depend on it.
+                            Message::Punch { session } => {
+                                // The sandbox's `send_to` takes the address first, unlike `std`.
+                                let _ = ctx
+                                    .socket
+                                    .send_to(from, &Message::PunchAck { session }.encode());
+                                return PluginOutput::Produced(from);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -222,6 +244,51 @@ mod tests {
             PluginOutput::Declined(FailureReason::Unsupported)
         ));
         assert!(started.elapsed() < Duration::from_millis(100), "must not wait out the budget");
+    }
+
+    #[test]
+    fn two_ends_that_both_punch_recognise_each_other() {
+        // The failure this prevents, seen on two real machines at once: each side reported
+        // "declined after 20s: NoResponse" while both were sending. The plugin accepted only a
+        // message carrying *its own* session id, and the two ends choose those independently, so
+        // neither ever recognised the other's probe. Punching needs both ends satisfied.
+        //
+        // The peer here never accepts: it answers a Punch with its own Punch, which is exactly what
+        // another `connect` call does.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let facing = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Ok((_, from)) = peer.recv_from(&mut buf) {
+                    // Its own session, not ours: the point of the test.
+                    let reply = Message::Punch { session: nearlink_protocol::SessionId::random() };
+                    let _ = peer.send_to(&reply.encode(), from);
+                    return;
+                }
+            }
+        });
+
+        let plugin = UdpPunchPlugin;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let punch_socket = PunchSocket::new(socket, vec![peer_addr]);
+        let candidates = vec![Candidate { addr: peer_addr }];
+        let ctx = PunchContext {
+            socket: &punch_socket,
+            peer_candidates: &candidates,
+            budget: Duration::from_secs(3),
+            session: nearlink_protocol::SessionId::random(),
+        };
+
+        match plugin.punch(&ctx) {
+            PluginOutput::Produced(addr) => assert_eq!(addr, peer_addr),
+            PluginOutput::Declined(reason) => {
+                panic!("a peer that punches back is present; got a decline: {reason:?}")
+            }
+            PluginOutput::NotApplicable => panic!("the punch plugin must not decline as inapplicable"),
+        }
+        facing.join().unwrap();
     }
 
     #[test]

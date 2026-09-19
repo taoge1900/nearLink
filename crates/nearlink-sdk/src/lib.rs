@@ -181,6 +181,15 @@ pub struct ConnectOptions {
     pub local_port: u16,
     /// What to do when an established link is lost.
     pub reconnect: ReconnectPolicy,
+    /// Pin the local address to send from, instead of letting the OS choose.
+    ///
+    /// Needed on a multi-homed host, which is the normal case for IPv6: this development machine
+    /// holds three global IPv6 addresses, and a socket bound to the unspecified address lets the OS
+    /// pick which one to send from. That choice is not the same as the address the peer is told to
+    /// reach us at, and a carrier commonly forwards only the address it considers active -- so the
+    /// peer punches a hole in a mapping that our own traffic never uses, and nothing arrives. The
+    /// symptom is a punch that times out while both ends are demonstrably sending.
+    pub local_addr: Option<std::net::IpAddr>,
 }
 
 impl Default for ConnectOptions {
@@ -189,6 +198,7 @@ impl Default for ConnectOptions {
             direct_timeout: Duration::from_millis(1500),
             local_port: 0,
             reconnect: ReconnectPolicy::default(),
+            local_addr: None,
         }
     }
 }
@@ -784,6 +794,7 @@ impl Connection {
                         &identity,
                         &candidates,
                         target.local_port,
+                        options.local_addr,
                         options.direct_timeout,
                         // The identity is the one learned when the connection was first set up.
                         // Re-reading it from this lookup would let a compromised service rotate in a
@@ -863,9 +874,24 @@ impl Connection {
         identity: &Identity,
         candidates: &[SocketAddr],
         local_port: u16,
+        local_addr: Option<std::net::IpAddr>,
         budget: Duration,
         expected_identity: Option<[u8; 32]>,
     ) -> Result<nearlink_engine::Link, String> {
+        // A pinned source address settles the family before the race, which is the point: on a host
+        // with several global addresses the OS would otherwise choose, and the address it chooses is
+        // not necessarily the one the peer was told to reach.
+        if let Some(addr) = local_addr {
+            let socket = UdpSocket::bind(SocketAddr::new(addr, local_port))
+                .map_err(|e| format!("could not bind {addr}: {e}"))?;
+            let addrs: Vec<SocketAddr> =
+                candidates.iter().copied().filter(|c| c.is_ipv6() == addr.is_ipv6()).collect();
+            if addrs.is_empty() {
+                return Err(format!("no candidate matches the pinned local address {addr}"));
+            }
+            return Self::establish_on(registry, socket, &addrs, identity, budget, expected_identity);
+        }
+
         // Group by family, preserving order within each.
         let mut families: Vec<(std::net::IpAddr, Vec<SocketAddr>)> = Vec::new();
         for c in candidates {
@@ -1001,6 +1027,7 @@ impl Connection {
                 &identity,
                 &candidates,
                 local_port,
+                options.local_addr,
                 budget,
                 expected_identity,
             ) {
@@ -1110,12 +1137,18 @@ impl Connection {
         // Two rounds cannot hold the same port, and holding a probe socket open would make every
         // accept fail with "address in use" -- a failure that looks like a network problem.
         let mut families = Vec::new();
-        for family in [
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        ] {
-            if UdpSocket::bind(SocketAddr::new(family, local_port)).is_ok() {
-                families.push(family);
+        match options.local_addr {
+            // Pinned: listen only there, because that is the address the peer was told about.
+            Some(addr) => families.push(addr),
+            None => {
+                for family in [
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                ] {
+                    if UdpSocket::bind(SocketAddr::new(family, local_port)).is_ok() {
+                        families.push(family);
+                    }
+                }
             }
         }
         if families.is_empty() {
