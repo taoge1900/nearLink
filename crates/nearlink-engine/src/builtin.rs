@@ -1,0 +1,272 @@
+//! The techniques that ship with NearLink — as plugins, indistinguishable from third-party ones.
+//!
+//! ## Why these are not built in
+//!
+//! It would be trivial to special-case the UDP punch in the engine: it is the technique that
+//! always exists, it needs no discovery, and calling it directly would save an indirection. That
+//! shortcut is exactly what the blueprint warns against, and the reason is not purity — it is that
+//! **a built-in path is a path that never gets the plugin system's scrutiny.** If the default
+//! technique bypasses the registry, then the registry is only exercised by the plugins nobody
+//! depends on, and the first time it breaks is when someone installs their first community plugin.
+//!
+//! So the built-ins register through [`PluginRegistry::register`] like anything else. They can be
+//! disabled, they accumulate a failure record, and a third-party plugin that beats them will win
+//! the race on merit.
+
+use nearlink_plugin_abi::{
+    FailureReason, NetworkEnvironment, PluginId, PluginKind, PluginOutput, PunchContext,
+    PunchPlugin, PUNCH_INTERVAL_MS,
+};
+use nearlink_protocol::{Candidate, Message};
+use std::net::SocketAddr;
+use std::time::Instant;
+
+/// The general-purpose UDP punch: send probes from both sides until one arrives.
+///
+/// This is the technique the product lives on today, and the one every other technique is measured
+/// against. It works by the mechanism all NAT traversal works by — an outbound datagram opens a
+/// mapping, and if both sides do it at overlapping times, each side's mapping admits the other's
+/// packets. Nothing is negotiated; the timing is the protocol.
+pub struct UdpPunchPlugin;
+
+impl PunchPlugin for UdpPunchPlugin {
+    fn id(&self) -> PluginId {
+        // Versioned like any third-party plugin, because it will be replaced like one: when a
+        // better default exists, this one should be retired by the same mechanism everyone else's
+        // is, and a version is what makes that a decision rather than a code change.
+        PluginId::new("udp-punch", "1.0.0")
+    }
+
+    fn kind(&self) -> PluginKind {
+        PluginKind::Puncher
+    }
+
+    fn punch(&self, ctx: &PunchContext<'_>) -> PluginOutput<SocketAddr> {
+        if ctx.peer_candidates.is_empty() {
+            return PluginOutput::Declined(FailureReason::Unsupported);
+        }
+
+        let probe = Message::Punch { session: ctx.session }.encode();
+        let deadline = Instant::now() + ctx.budget;
+        let interval = std::time::Duration::from_millis(PUNCH_INTERVAL_MS);
+
+        while Instant::now() < deadline {
+            // Probe every candidate each round rather than sweeping them in sequence: the point of
+            // a sweep is to have probes in flight to all of them at overlapping times, and
+            // sequential probing means the last candidate is tried long after the peer may have
+            // given up.
+            for candidate in ctx.peer_candidates {
+                match ctx.socket.send_to(candidate.addr, &probe) {
+                    Ok(_) => {}
+                    // A refused destination is a programming error (the allow-list is the
+                    // contract), not a network condition — the plugin misbehaved.
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        eprintln!("nearlink udp-punch: sandbox refused {candidate:?}: {e}");
+                        return PluginOutput::Declined(FailureReason::PluginError);
+                    }
+                    // A real network error (no route, address family unsupported) is a property
+                    // of this candidate, not of the technique: try the others before giving up.
+                    Err(_) => continue,
+                }
+            }
+
+            match ctx.socket.recv(interval) {
+                Ok(Some((payload, from))) => {
+                    // Any packet carrying our session id is proof the path is open. Requiring it
+                    // to be an *ack* would be stricter than necessary and slower: a peer whose own
+                    // probe reached us before our ack did is already evidence enough, and the
+                    // handshake that follows is the real proof of a usable path anyway.
+                    if let Ok(message) = Message::decode(&payload) {
+                        if message.session() == ctx.session {
+                            return PluginOutput::Produced(from);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return PluginOutput::Declined(FailureReason::PluginError),
+            }
+        }
+
+        PluginOutput::Declined(FailureReason::NoResponse)
+    }
+}
+
+/// Offers this machine's routable addresses as candidates.
+///
+/// Trivial today, and kept separate anyway: this is the seam where UPnP mappings, NAT-PMP, PCP and
+/// STUN-reflexive addresses will arrive, and each of those is its own plugin with its own failure
+/// record. Folding them in here later would mean one plugin that is really four, and the registry
+/// could no longer tell which of them is failing.
+pub struct RouteProbePlugin;
+
+impl PunchPlugin for RouteProbePlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("route-probe", "1.0.0")
+    }
+
+    fn kind(&self) -> PluginKind {
+        PluginKind::CandidateSource
+    }
+
+    fn fingerprint(&self, env: &NetworkEnvironment) -> PluginOutput<()> {
+        // A machine with no route at all has nothing to offer; saying so is better than
+        // contributing an empty list, because the reason ends up in the diagnostics.
+        if env.local_addresses.is_empty() {
+            return PluginOutput::Declined(FailureReason::Unsupported);
+        }
+        PluginOutput::Produced(())
+    }
+
+    fn candidates(&self, env: &NetworkEnvironment) -> Vec<Candidate> {
+        env.local_addresses
+            .iter()
+            .map(|addr| Candidate { addr: *addr })
+            .collect()
+    }
+
+    fn punch(&self, _ctx: &PunchContext<'_>) -> PluginOutput<SocketAddr> {
+        // A candidate source never punches. Returning NotApplicable rather than panicking is
+        // deliberate: the registry already filters by kind, but a plugin should not be able to
+        // take the process down if that filter is ever loosened.
+        PluginOutput::NotApplicable
+    }
+}
+
+/// The plugins that ship with NearLink, ready to register.
+///
+/// An explicit list rather than an automatic registration at load time: a plugin that installs
+/// itself is one an operator cannot decline, and the ability to *not* run a technique is half of
+/// what the plugin system is for.
+pub fn builtin_plugins() -> Vec<std::sync::Arc<dyn PunchPlugin>> {
+    vec![
+        std::sync::Arc::new(RouteProbePlugin),
+        std::sync::Arc::new(UdpPunchPlugin),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nearlink_plugin_abi::PunchSocket;
+    use std::net::UdpSocket;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn env_with(addresses: &[&str]) -> NetworkEnvironment {
+        NetworkEnvironment {
+            local_addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+            ipv6_usable: false,
+            isp: None,
+        }
+    }
+
+    #[test]
+    fn route_probe_offers_what_the_environment_has() {
+        let plugin = RouteProbePlugin;
+        // IPv6 literal in brackets: an address with a port is ambiguous otherwise, and the parser
+        // is right to refuse it.
+        let env = env_with(&["192.168.1.5:0", "[2408:823c::1]:0"]);
+        let candidates = plugin.candidates(&env);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].addr, "192.168.1.5:0".parse().unwrap());
+        assert!(candidates[1].addr.is_ipv6());
+    }
+
+    #[test]
+    fn route_probe_declines_on_a_machine_with_no_route() {
+        // Declining rather than contributing an empty list: the reason lands in the diagnostics,
+        // and an empty contribution would look like the plugin worked and found nothing.
+        let plugin = RouteProbePlugin;
+        assert!(matches!(
+            plugin.fingerprint(&env_with(&[])),
+            PluginOutput::Declined(FailureReason::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn udp_punch_reports_no_response_when_nobody_answers() {
+        // The ordinary outcome on a hostile network — and the signal the registry needs in order
+        // to consider retiring this technique on this machine.
+        let plugin = UdpPunchPlugin;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let punch_socket = PunchSocket::new(socket, vec![dead]);
+        let candidates = vec![Candidate { addr: dead }];
+        let ctx = PunchContext {
+            socket: &punch_socket,
+            peer_candidates: &candidates,
+            budget: Duration::from_millis(300),
+            session: nearlink_protocol::SessionId::random(),
+        };
+        assert!(matches!(
+            plugin.punch(&ctx),
+            PluginOutput::Declined(FailureReason::NoResponse)
+        ));
+    }
+
+    #[test]
+    fn udp_punch_declines_immediately_with_no_candidates() {
+        // Rather than burning the budget discovering there is nowhere to send.
+        let plugin = UdpPunchPlugin;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let punch_socket = PunchSocket::new(socket, vec![]);
+        let ctx = PunchContext {
+            socket: &punch_socket,
+            peer_candidates: &[],
+            budget: Duration::from_secs(5),
+            session: nearlink_protocol::SessionId::random(),
+        };
+        let started = Instant::now();
+        assert!(matches!(
+            plugin.punch(&ctx),
+            PluginOutput::Declined(FailureReason::Unsupported)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100), "must not wait out the budget");
+    }
+
+    #[test]
+    fn udp_punch_opens_a_path_to_a_responder() {
+        // The technique working, against a real socket that answers with a matching session.
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let responder_addr = responder.local_addr().unwrap();
+        let session = nearlink_protocol::SessionId::random();
+
+        let reply_session = session;
+        let answering = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((_, from)) = responder.recv_from(&mut buf) {
+                let _ = responder.send_to(&Message::PunchAck { session: reply_session }.encode(), from);
+            }
+        });
+
+        let plugin = UdpPunchPlugin;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let punch_socket = PunchSocket::new(socket, vec![responder_addr]);
+        let candidates = vec![Candidate { addr: responder_addr }];
+        let ctx = PunchContext {
+            socket: &punch_socket,
+            peer_candidates: &candidates,
+            budget: Duration::from_secs(2),
+            session,
+        };
+
+        match plugin.punch(&ctx) {
+            PluginOutput::Produced(addr) => assert_eq!(addr, responder_addr),
+            PluginOutput::Declined(reason) => panic!("expected a path, got a decline: {reason:?}"),
+            PluginOutput::NotApplicable => panic!("the punch plugin must not decline as inapplicable"),
+        }
+        answering.join().unwrap();
+    }
+
+    #[test]
+    fn the_builtins_are_ordinary_plugins() {
+        // The property this file exists to preserve: nothing about them is special-cased.
+        let plugins = builtin_plugins();
+        assert_eq!(plugins.len(), 2);
+        let kinds: Vec<PluginKind> = plugins.iter().map(|p| p.kind()).collect();
+        assert!(kinds.contains(&PluginKind::CandidateSource));
+        assert!(kinds.contains(&PluginKind::Puncher));
+        // And they are all Arc-able trait objects, like any third-party plugin.
+        let _: Vec<Arc<dyn PunchPlugin>> = plugins;
+    }
+}

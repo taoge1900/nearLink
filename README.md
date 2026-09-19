@@ -46,6 +46,42 @@ of the way.
   round-trip time, and it will not modify your router, your optical modem, or your system
   routing to work around a policy an administrator set deliberately.
 
+## Everything is a plugin
+
+Every technique for connecting two peers is a plugin, and **nothing is built in** — including the
+UDP punch the product runs on today, which registers through the same path a third-party plugin
+does. That is a deliberate constraint rather than tidiness: a built-in path is one the plugin
+system never exercises, so the first time the system breaks is when a user installs their first
+community plugin.
+
+The reason is not architectural fashion. Network conditions are a fragmented jungle — carriers
+change policy, optical modems get new firmware, a campus firewall that passed traffic last term
+now drops it. No single algorithm covers that, so **the ability to add, test, retire and re-add
+techniques is the mechanism by which this engine improves at all**.
+
+| Stage | What a plugin does |
+|---|---|
+| Recognise | `fingerprint(env)` — "this network looks like one I work on" |
+| Offer | `candidates(env)` — places this technique believes the peer can be reached |
+| Try | `punch(ctx)` — actually attempt it |
+| Learn | `on_success` / `on_failure` — so the registry keeps what works |
+
+The registry is the only non-plugin part: it decides what runs, runs it concurrently, and keeps
+score. Retiring is **consecutive-failure based** — a technique that works sometimes is conditional,
+not broken, and retiring on a total-failure ratio would remove exactly the plugins written for
+difficult networks. A plugin that has never run is never retired: zero samples is not evidence.
+
+**Sandboxing is in the types, not in the rules.** A plugin gets a socket carrying an **allow-list**
+of destinations (the candidates the registry is willing to have probed), and there is no API for
+reaching anywhere else. No filesystem access exists to abuse. And a plugin cannot mark a link
+established — the handshake is not pluggable, so a hostile plugin can waste an attempt but cannot
+hand a session to the wrong peer.
+
+The gap, stated rather than implied: this is an in-process ABI, so a plugin is trusted code with
+the process's privileges. The blueprint's destination — signature verification plus a WASM sandbox
+— is not implemented; the ABI is shaped to survive that move (no borrowed references escape a
+call, outcomes are plain data).
+
 ## Why "Open Core, Closed Heart"
 
 The core punching algorithm ships as a **closed-source binary**. The reasoning is in the project
@@ -65,6 +101,7 @@ closed is the tuning. See `PRIVACY.md` for what that tuning does and does not co
 
 | Path | What it is | License |
 |---|---|---|
+| `crates/nearlink-plugin-abi` | The plugin interface: every punching technique is one of these | Apache-2.0 |
 | `crates/nearlink-protocol` | The wire format: what two nodes say to each other, byte for byte. Public by design | Apache-2.0 |
 | `crates/nearlink-engine` | The connection engine: punch, handshake, encrypted link. The closed-core candidate | Apache-2.0 (to be relicensed on extraction) |
 | `crates/nearlink-signaling` | The introduction service: tells two peers where each other might be, and nothing else | Apache-2.0 |

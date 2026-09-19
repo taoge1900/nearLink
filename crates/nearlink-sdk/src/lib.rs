@@ -93,6 +93,35 @@ impl fmt::Display for PeerId {
     }
 }
 
+/// The process-wide plugin registry, populated with the built-in techniques on first use.
+///
+/// Process-wide rather than per-connection because **a plugin's health is cumulative**: "retire a
+/// technique after repeated failure" only means anything if the failures of one connection attempt
+/// are visible to the next. A per-connection registry would reset the record every time, so no
+/// plugin would ever be retired and the adaptive half of the architecture would be inert while
+/// appearing to work.
+///
+/// Exposed so an operator can disable a technique by hand — the automatic retirement is a
+/// heuristic, and a heuristic without an override is a trap.
+pub fn plugin_registry() -> Arc<nearlink_engine::PluginRegistry> {
+    use std::sync::OnceLock;
+    static REGISTRY: OnceLock<Arc<nearlink_engine::PluginRegistry>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| {
+            let registry = nearlink_engine::PluginRegistry::new();
+            for plugin in nearlink_engine::builtin_plugins() {
+                registry.register(plugin);
+            }
+            Arc::new(registry)
+        })
+        .clone()
+}
+
+/// Internal alias used by the connection paths.
+fn default_registry() -> Arc<nearlink_engine::PluginRegistry> {
+    plugin_registry()
+}
+
 /// A device's long-term identity.
 ///
 /// A wrapper rather than a re-export: the engine's identity type must not appear in this crate's
@@ -473,53 +502,73 @@ impl Connection {
         let worker_error = last_error.clone();
         let budget = options.direct_timeout;
 
+        let registry = default_registry();
+
         std::thread::spawn(move || {
-            let mut last_failure: Option<String> = None;
-            for candidate in candidates {
-                // Every attempt works through a handle onto the *same* underlying socket, so all
-                // candidates are probed from one local port. A NAT opens one mapping per local
-                // port, so probing five candidates from five ports asks it to open five holes and
-                // multiplies the ways the attempt can fail.
-                let Ok(handle) = socket.try_clone() else {
-                    last_failure = Some("could not duplicate the local socket".into());
-                    break;
-                };
-                match nearlink_engine::Link::connect(handle, candidate, &identity.inner, budget) {
-                    Ok(link) => {
-                        if let Some(expected) = expected_identity {
-                            if link.peer_identity() != expected {
-                                // The handshake succeeded, but with someone other than the peer
-                                // the service named. Refuse — connecting anyway would hand the
-                                // session to whoever won the race.
-                                *worker_error.lock().unwrap() = Some(format!(
-                                    "someone answered at {candidate} but does not hold the \
-                                     identity the signalling service named"
-                                ));
-                                Self::transition_if_still_punching(
-                                    &worker_state,
-                                    &worker_observer,
-                                    LinkState::Disconnected,
-                                );
-                                return;
-                            }
+            // Where this machine believes it can be reached. Prepared by the engine rather than by
+            // a plugin, because it describes the *environment* every plugin works in — the same
+            // division as `NetworkEnvironment` itself.
+            let env = nearlink_engine::NetworkEnvironment {
+                local_addresses: nearlink_engine::outbound_candidates(),
+                ipv6_usable: false,
+                isp: None,
+            };
+
+            // Finding a path is entirely the plugins' business: the registry runs every active
+            // puncher concurrently on one shared socket, and the first to open a NAT mapping wins.
+            let session = nearlink_engine::SessionId::random();
+            let Some(opened) = nearlink_engine::race_punchers(
+                &registry,
+                &env,
+                &socket,
+                &candidates,
+                session,
+                budget,
+            ) else {
+                *worker_error.lock().unwrap() = Some(
+                    "no plugin opened a path within the budget (see the plugin registry's                      health report for which techniques were tried)"
+                        .into(),
+                );
+                Self::transition_if_still_punching(
+                    &worker_state,
+                    &worker_observer,
+                    LinkState::Disconnected,
+                );
+                return;
+            };
+
+            // Authenticating the peer is *not* pluggable. A plugin decides where to try; only the
+            // handshake decides whether whoever answered is who they claim to be.
+            match nearlink_engine::Link::handshake(socket, opened, &identity.inner, budget, session)
+            {
+                Ok(link) => {
+                    if let Some(expected) = expected_identity {
+                        if link.peer_identity() != expected {
+                            *worker_error.lock().unwrap() = Some(format!(
+                                "someone answered at {opened} but does not hold the identity \n                                 the signalling service named"
+                            ));
+                            Self::transition_if_still_punching(
+                                &worker_state,
+                                &worker_observer,
+                                LinkState::Disconnected,
+                            );
+                            return;
                         }
-                        if Self::claim_direct(&worker_state, &worker_observer) {
-                            *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
-                        }
-                        return;
                     }
-                    Err(e) => last_failure = Some(format!("{candidate}: {e}")),
+                    if Self::claim_direct(&worker_state, &worker_observer) {
+                        *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                    }
+                }
+                Err(e) => {
+                    *worker_error.lock().unwrap() =
+                        Some(format!("the path to {opened} opened but the handshake failed: {e}"));
+                    Self::transition_if_still_punching(
+                        &worker_state,
+                        &worker_observer,
+                        LinkState::Disconnected,
+                    );
                 }
             }
-            *worker_error.lock().unwrap() = Some(match last_failure {
-                Some(msg) => format!("no candidate produced a link (last: {msg})"),
-                None => "there was no candidate address to try".to_string(),
-            });
-            Self::transition_if_still_punching(
-                &worker_state,
-                &worker_observer,
-                LinkState::Disconnected,
-            );
         });
 
         Ok(Self { peer, state, link: link_slot, observer, last_error })

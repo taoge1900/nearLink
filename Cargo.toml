@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/nearlink-plugin-abi",
     "crates/nearlink-protocol",
     "crates/nearlink-engine",
     "crates/nearlink-signaling",

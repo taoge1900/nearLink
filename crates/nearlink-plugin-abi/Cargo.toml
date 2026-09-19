@@ -1,0 +1,11 @@
+[package]
+name = "nearlink-plugin-abi"
+description = "NearLink plugin ABI — every punching technique is a plugin, and this is what one looks like"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nearlink-protocol = { path = "../nearlink-protocol" }

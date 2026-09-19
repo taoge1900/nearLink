@@ -194,6 +194,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "curve25519-dalek",
+ "nearlink-plugin-abi",
  "nearlink-protocol",
  "rand",
  "ring",
@@ -206,6 +207,13 @@ dependencies = [
  "nearlink-sdk",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nearlink-plugin-abi"
+version = "0.1.0"
+dependencies = [
+ "nearlink-protocol",
 ]
 
 [[package]]

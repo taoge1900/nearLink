@@ -21,6 +21,7 @@ rust-version.workspace = true
 
 [dependencies]
 nearlink-protocol = { path = "../nearlink-protocol" }
+nearlink-plugin-abi = { path = "../nearlink-plugin-abi" }
 aes-gcm = "0.10"
 curve25519-dalek = "4"
 rand = "0.8"

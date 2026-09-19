@@ -224,6 +224,77 @@ impl Link {
         Ok(Self::new(socket, peer, session, key, peer_identity))
     }
 
+    /// Completes a handshake on a path that is **already open**.
+    ///
+    /// Split out of [`Link::connect`] because the two halves have different owners, and that split
+    /// is the whole point of the plugin architecture: **finding a path is a plugin's job**, while
+    /// authenticating a peer is not pluggable at all. A plugin decides *where to try*; only this
+    /// decides *whether the peer is who it claims to be*. Letting a community plugin influence the
+    /// latter would make "install a plugin" mean "let a stranger into every session".
+    ///
+    /// `session` must be the same session the punch was performed under — that is what ties the
+    /// handshake to the path that was just opened, rather than to any other packet that happens to
+    /// arrive on this port.
+    pub fn handshake(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+        session: SessionId,
+    ) -> Result<Self, LinkError> {
+        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
+        let deadline = Instant::now() + budget;
+
+        let ephemeral = EphemeralKey::generate();
+        let signature =
+            identity.sign_handshake(HandshakeRole::Initiator, &session, &ephemeral.public_key());
+        socket.send_to(
+            &Message::Hello {
+                session,
+                ephemeral: ephemeral.public_key(),
+                identity: identity.public_key(),
+                signature,
+            }
+            .encode(),
+            peer,
+        )?;
+
+        let mut established = None;
+        while Instant::now() < deadline && established.is_none() {
+            match Self::recv_message(&socket, Some(session)) {
+                Ok(Some(Message::HelloAck {
+                    ephemeral: their_ephemeral,
+                    identity: their_identity,
+                    signature: their_signature,
+                    ..
+                })) => {
+                    if !Identity::verify_handshake(
+                        &their_identity,
+                        HandshakeRole::Responder,
+                        &session,
+                        &their_ephemeral,
+                        &their_signature,
+                    ) {
+                        return Err(LinkError::Crypto(CryptoError::BadSignature));
+                    }
+                    let shared = ephemeral
+                        .diffie_hellman(&their_ephemeral)
+                        .ok_or(LinkError::UnacceptablePeerKey)?;
+                    established = Some((shared.derive_session_key(&session), their_identity));
+                }
+                Ok(Some(Message::Punch { .. })) | Ok(None) => {
+                    // Keep the mapping alive: a NAT that has not yet seen return traffic is within
+                    // its rights to drop the mapping, and the punch that opened it has stopped.
+                    socket.send_to(&Message::Punch { session }.encode(), peer)?;
+                }
+                Ok(Some(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
+        Ok(Self::new(socket, peer, session, key, peer_identity))
+    }
+
     /// Accepts a link from whoever reaches this socket first.
     ///
     /// The peer address is learned from the traffic rather than configured, because on a real
