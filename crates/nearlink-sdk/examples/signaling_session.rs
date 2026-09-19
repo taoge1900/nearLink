@@ -98,9 +98,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     say!("=== signaling_session start role={role} signal={signal} me={my_id} peer={peer_id} port={local_port} runtime={runtime:?} ===");
 
-    // One identity for the whole run. A reconnect that arrived with a new key would be a different
-    // machine as far as the peer is concerned, and the peer's continuity of trust would be gone.
-    let identity = Identity::generate();
+    // One identity across runs, persisted next to the session log.
+    //
+    // A machine keeps its key when it reboots; a test that generated a fresh one on every start would
+    // be modelling a different machine each time, and the peer is right to refuse it -- the identity
+    // a reconnect presents is pinned to the one first authenticated, precisely so that a compromised
+    // signalling service cannot rotate in a substitute. Observed as a reconnect that opened a path
+    // and then failed the handshake, over and over, against a peer that had simply restarted.
+    let identity_path = std::env::var("SESSION_IDENTITY").unwrap_or_else(|_| "identity.pkcs8".into());
+    let identity = match std::fs::read(&identity_path) {
+        Ok(bytes) => match Identity::from_pkcs8(&bytes) {
+            Ok(id) => id,
+            // A corrupt file is replaced rather than fatal: this is a test program, and refusing to
+            // start because a scratch file went bad would help nobody.
+            Err(_) => Identity::generate(),
+        },
+        Err(_) => {
+            let id = Identity::generate();
+            let _ = std::fs::write(&identity_path, id.to_pkcs8());
+            id
+        }
+    };
+    let _ = std::fs::write(&identity_path, identity.to_pkcs8());
     say!("identity {}", hex(&identity.public_key()));
 
     let options = ConnectOptions {
