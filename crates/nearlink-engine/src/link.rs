@@ -249,16 +249,16 @@ impl Link {
         let ephemeral = EphemeralKey::generate();
         let signature =
             identity.sign_handshake(HandshakeRole::Initiator, &session, &ephemeral.public_key());
-        socket.send_to(
-            &Message::Hello {
-                session,
-                ephemeral: ephemeral.public_key(),
-                identity: identity.public_key(),
-                signature,
-            }
-            .encode(),
-            peer,
-        )?;
+        // Encoded once and reused for every resend: the signature covers exactly these fields, so
+        // rebuilding the message per attempt would produce identical bytes at a higher cost.
+        let hello = Message::Hello {
+            session,
+            ephemeral: ephemeral.public_key(),
+            identity: identity.public_key(),
+            signature,
+        }
+        .encode();
+        socket.send_to(&hello, peer)?;
 
         let mut established = None;
         while Instant::now() < deadline && established.is_none() {
@@ -283,10 +283,25 @@ impl Link {
                         .ok_or(LinkError::UnacceptablePeerKey)?;
                     established = Some((shared.derive_session_key(&session), their_identity));
                 }
-                Ok(Some(Message::Punch { .. })) | Ok(None) => {
+                Ok(Some(Message::Punch { .. })) => {
                     // Keep the mapping alive: a NAT that has not yet seen return traffic is within
                     // its rights to drop the mapping, and the punch that opened it has stopped.
                     socket.send_to(&Message::Punch { session }.encode(), peer)?;
+                }
+                Ok(None) => {
+                    // The read timed out, so resend the Hello.
+                    //
+                    // This is not belt-and-braces, and the cost of leaving it out was measured on a
+                    // real path: the responder side finishes its punch *after* this side has sent
+                    // its first Hello, so a single Hello is very often sent into a socket that is
+                    // not yet accepting. The peer then spends its whole 120 s budget waiting for a
+                    // message that will never be sent again, flips to initiator, and the two ends
+                    // deadlock as two initiators. Observed: the initiator sent for 300 s and got no
+                    // ack while the responder reported "accept did not complete".
+                    //
+                    // A handshake that opens with a single unretried datagram is not a handshake;
+                    // the punch resends its probes for exactly the same reason.
+                    socket.send_to(&hello, peer)?;
                 }
                 Ok(Some(_)) => {}
                 Err(e) => return Err(e.into()),
@@ -740,6 +755,55 @@ mod tests {
         assert!(link.metrics().rtt_ms.is_some());
         assert!(!link.metrics().is_ipv6, "loopback v4");
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn a_responder_that_starts_late_still_links_because_the_hello_is_resent() {
+        // The failure this test exists for, measured on a real path: the responder finishes its
+        // punch *after* the initiator has sent its first Hello, so the first Hello lands on a socket
+        // that is not yet accepting. When the Hello was sent once, the responder then waited out its
+        // whole budget for a message that would never be sent again, flipped to initiator, and the
+        // two ends deadlocked as two initiators -- the connection still happened, but only after
+        // several minutes and several rounds.
+        //
+        // The delay here is deliberately longer than the read timeout, so the first Hello is
+        // certainly gone before anyone is listening.
+        let sa = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_b = sb.local_addr().unwrap();
+
+        // Both identities are generated here and their public halves kept, because the property
+        // worth asserting is *whose* key each side ended up holding -- each side must see the
+        // other's, not its own, which a test that only checked "both linked" would not catch.
+        let initiator_identity = Identity::generate();
+        let responder_identity = Identity::generate();
+        let initiator_pk = initiator_identity.public_key();
+        let responder_pk = responder_identity.public_key();
+
+        let responder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            Link::accept(sb, &responder_identity, Duration::from_secs(6))
+        });
+
+        let link = Link::handshake(
+            sa,
+            addr_b,
+            &initiator_identity,
+            Duration::from_secs(6),
+            SessionId::random(),
+        )
+        .expect("a resent Hello must reach a responder that started late");
+        let accepted = responder.join().unwrap().expect("responder must link");
+        assert_eq!(
+            link.peer_identity(),
+            responder_pk,
+            "the initiator must hold the responder's identity"
+        );
+        assert_eq!(
+            accepted.peer_identity(),
+            initiator_pk,
+            "the responder must hold the initiator's identity"
+        );
     }
 
     #[test]
