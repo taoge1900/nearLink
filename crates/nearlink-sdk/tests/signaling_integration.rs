@@ -13,6 +13,7 @@ fn options() -> ConnectOptions {
     ConnectOptions {
         direct_timeout: Duration::from_secs(4),
         local_port: 0,
+        ..Default::default()
     }
 }
 

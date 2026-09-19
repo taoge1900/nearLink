@@ -61,6 +61,7 @@ fn connect_options() -> ConnectOptions {
         // it is the difference between "the test cannot be run" and "the test runs".
         direct_timeout: Duration::from_secs(90),
         local_port: 0,
+        ..Default::default()
     }
 }
 

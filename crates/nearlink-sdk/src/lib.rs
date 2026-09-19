@@ -61,7 +61,7 @@
 
 use std::fmt;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -179,6 +179,8 @@ pub struct ConnectOptions {
     /// Local port to bind. `0` lets the OS choose, which is almost always what you want: a fixed
     /// port is a fixed piece of information for anyone scanning, and buys nothing.
     pub local_port: u16,
+    /// What to do when an established link is lost.
+    pub reconnect: ReconnectPolicy,
 }
 
 impl Default for ConnectOptions {
@@ -186,8 +188,75 @@ impl Default for ConnectOptions {
         Self {
             direct_timeout: Duration::from_millis(1500),
             local_port: 0,
+            reconnect: ReconnectPolicy::default(),
         }
     }
+}
+
+/// How to recover a link that has been lost.
+///
+/// Reconnection is not "try the same address again". A dropped link usually means that address
+/// stopped working — the mapping expired, the network changed, the peer's NAT rebound — so the only
+/// recovery with a chance is to ask the signalling service where the peer is *now* and punch a fresh
+/// path there. That is why this belongs to the SDK rather than to the caller: only the layer that
+/// owns the lookup can redo it, and a caller left to re-issue `connect_by_id` by hand would have to
+/// notice the loss, re-resolve, and re-authenticate on its own.
+///
+/// Disabled by default (`attempts: 0`), so adding it changes nothing for callers that do not ask for
+/// it. A caller that needs a connection to survive its network has to say so.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconnectPolicy {
+    /// How many times to re-establish after a loss. `0` disables reconnection.
+    pub attempts: u32,
+    /// Wait before each attempt. Reconnecting instantly tends to hit the same broken condition.
+    pub backoff: Duration,
+    /// How often to check that the live link is still alive.
+    pub probe_interval: Duration,
+    /// How long a liveness check may take before the link is declared dead.
+    pub probe_timeout: Duration,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            backoff: Duration::from_secs(2),
+            probe_interval: Duration::from_secs(3),
+            probe_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// Keeps trying indefinitely: the controlled machine is expected to sit still for days, and a
+    /// remote-desktop session that gives up after N drops is not usable.
+    pub fn forever() -> Self {
+        Self { attempts: u32::MAX, ..Self::default() }
+    }
+
+    /// Suited to tests: short intervals, so a drop is noticed in about a second instead of in the
+    /// tens of seconds a production interval would take.
+    pub fn quick() -> Self {
+        Self {
+            attempts: 5,
+            backoff: Duration::from_millis(200),
+            probe_interval: Duration::from_millis(400),
+            probe_timeout: Duration::from_millis(400),
+        }
+    }
+}
+
+/// The signalling coordinates a reconnect needs, kept with the connection.
+///
+/// Held as plain data rather than as a `Connection` field because only the by-id paths have them: a
+/// `connect` call supplied addresses directly and has nothing to re-resolve.
+struct SignalingTarget {
+    server: SocketAddr,
+    local_id: String,
+    peer_id: String,
+    local_port: u16,
+    /// The identity the signalling service named at connect time, pinned for every retry.
+    expected: [u8; 32],
 }
 
 /// Where the link currently is.
@@ -325,6 +394,11 @@ pub struct Connection {
     /// for help. The engine knows the difference; throwing it away at the API boundary is how that
     /// knowledge gets lost.
     last_error: Arc<Mutex<Option<String>>>,
+    /// Set by [`Connection::stop`], read by the reconnect supervisor.
+    ///
+    /// Without it a supervisor is a thread that outlives its connection: harmless in a process that
+    /// exits, a leak in one that connects to many peers over time.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Connection {
@@ -389,7 +463,7 @@ impl Connection {
     ) -> Result<Self, Error> {
         // A per-call identity: this entry point has no identity to offer, so a peer that remembers
         // this device will not recognise it next time. Use `listen_by_id` for the real case.
-        Self::start_listening(PeerId::new(peer), Identity::generate(), local_port, options)
+        Self::start_listening(PeerId::new(peer), Identity::generate(), local_port, options, None)
     }
 
     /// Opens a path using the engine's full punch: STUN discovery, address exchange, probing.
@@ -478,7 +552,14 @@ impl Connection {
             }
         });
 
-        Ok(Self { peer, state, link: link_slot, observer, last_error })
+        Ok(Self {
+            peer,
+            state,
+            link: link_slot,
+            observer,
+            last_error,
+            stopped: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// Connects to a peer **by ID**, using a signalling server to find it.
@@ -513,21 +594,67 @@ impl Connection {
 
         // Publish where *we* can be reached, so the peer can punch back. Without this the attempt
         // is one-sided and only works when the peer's NAT happens to be open.
+        let local_id: String = local_id.into();
+        let (candidates, expected) =
+            Self::resolve(signaling_server, &local_id, peer.as_str(), identity, local_port)?;
+
+        let connection = Self::start_punch(
+            peer.clone(),
+            candidates,
+            Some(expected),
+            identity.clone(),
+            local_port,
+            options.clone(),
+        )?;
+
+        // Reconnection belongs here rather than to the caller: only this layer holds the signalling
+        // coordinates, and a caller left to re-issue the call itself would have to notice the loss,
+        // re-resolve the peer, and re-authenticate -- three things the API it holds cannot do.
+        if options.reconnect.attempts > 0 {
+            Self::supervise(
+                &connection,
+                SignalingTarget {
+                    server: signaling_server,
+                    local_id,
+                    peer_id: peer.as_str().to_owned(),
+                    local_port,
+                    expected,
+                },
+                identity.clone(),
+                options,
+            );
+        }
+
+        Ok(connection)
+    }
+
+    /// Registers where we can be reached and looks the peer up.
+    ///
+    /// Registering is part of a lookup rather than one-off setup: a registration expires, and "the
+    /// peer can no longer find us" is as much a thing a reconnect must fix as "we can no longer find
+    /// it". Doing both together means a reconnect refreshes our own presence on the way past.
+    fn resolve(
+        server: SocketAddr,
+        local_id: &str,
+        peer_id: &str,
+        identity: &Identity,
+        local_port: u16,
+    ) -> Result<(Vec<SocketAddr>, [u8; 32]), Error> {
         let my_candidates =
             nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
         let registration = nearlink_signaling::Registration {
-            peer_id: local_id.into(),
+            peer_id: local_id.to_owned(),
             identity: identity.public_key().to_vec(),
             candidates: my_candidates,
         };
-        let mut client = nearlink_signaling::Client::connect(signaling_server)
+        let mut client = nearlink_signaling::Client::connect(server)
             .map_err(|e| Error::Signaling(e.to_string()))?;
         client
             .register(&registration)
             .map_err(|e| Error::Signaling(e.to_string()))?;
 
         let their = match client
-            .lookup(peer.as_str())
+            .lookup(peer_id)
             .map_err(|e| Error::Signaling(e.to_string()))?
         {
             nearlink_signaling::Response::Peer { registration } => registration,
@@ -548,15 +675,232 @@ impl Connection {
             .as_slice()
             .try_into()
             .map_err(|_| Error::Signaling("the service returned a malformed identity".into()))?;
+        Ok((their.candidates, expected))
+    }
 
-        Self::start_punch(
-            peer,
-            their.candidates,
-            Some(expected),
-            identity.clone(),
+    /// Whether a link that has stopped moving should be treated as dead.
+    ///
+    /// Two ends need this answer -- a caller recovering a dropped link, and a listener deciding when
+    /// to re-arm -- and they must agree, because "dead" on one side and "alive" on the other is how a
+    /// session ends up with one end reconnecting and the other still writing into a socket nobody
+    /// reads.
+    ///
+    /// The counter is only trusted when it has actually had a chance to move, and a probe confirms
+    /// before anything is torn down: a caller that is briefly between reads also freezes the counter,
+    /// and reconnecting a healthy link is worse than waiting one more interval.
+    fn link_is_dead(
+        link: &Arc<Mutex<nearlink_engine::Link>>,
+        probe_interval: Duration,
+        probe_timeout: Duration,
+    ) -> bool {
+        let before = match link.lock() {
+            Ok(l) => l.metrics().received,
+            // A poisoned lock means another thread panicked holding it. The link is not usable, and
+            // pretending otherwise would keep a dead session in the slot.
+            Err(_) => return true,
+        };
+        std::thread::sleep(probe_interval);
+        let after = match link.lock() {
+            Ok(l) => l.metrics().received,
+            Err(_) => return true,
+        };
+        if after != before {
+            return false;
+        }
+        match link.lock() {
+            Ok(l) => l.measure_rtt(probe_timeout).is_err(),
+            Err(_) => true,
+        }
+    }
+
+    /// Watches a connection and re-establishes it when the link dies.
+    ///
+    /// Liveness is judged from the link's own received-packet counter: if it has not moved across a
+    /// probe interval the link is *suspected* dead, and a round trip is attempted to confirm before
+    /// anything is torn down. Confirming matters because a caller that has briefly stopped reading
+    /// freezes that counter too, and reconnecting a healthy link is worse than waiting one more
+    /// interval.
+    ///
+    /// The retry re-resolves through signalling and binds a **new** socket: a retry that reused the
+    /// old mapping would be retrying the very thing that broke.
+    fn supervise(
+        connection: &Self,
+        target: SignalingTarget,
+        identity: Identity,
+        options: ConnectOptions,
+    ) {
+        let state = connection.state.clone();
+        let link_slot = connection.link.clone();
+        let observer = connection.observer.clone();
+        let last_error = connection.last_error.clone();
+        let stopped = connection.stopped.clone();
+        let policy = options.reconnect;
+
+        std::thread::spawn(move || {
+            let registry = default_registry();
+            let mut remaining = policy.attempts;
+
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(policy.probe_interval);
+
+                let Some(link) = link_slot.lock().unwrap().clone() else {
+                    // Nothing established yet: the initial attempt owns this window.
+                    continue;
+                };
+
+                if !Self::link_is_dead(&link, policy.probe_interval, policy.probe_timeout) {
+                    continue;
+                }
+
+                if remaining == 0 {
+                    *last_error.lock().unwrap() =
+                        Some("the link was lost and no reconnect attempts remain".into());
+                    Self::publish_state(&state, &observer, LinkState::Disconnected);
+                    return;
+                }
+                remaining -= 1;
+
+                // Report the loss as what it is: back to punching, not still direct. A UI left
+                // showing "connected" for the length of a reconnect would be lying.
+                Self::publish_state(&state, &observer, LinkState::Punching);
+                *link_slot.lock().unwrap() = None;
+                drop(link);
+
+                std::thread::sleep(policy.backoff);
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                let attempt = Self::resolve(
+                    target.server,
+                    &target.local_id,
+                    &target.peer_id,
+                    &identity,
+                    target.local_port,
+                )
+                .and_then(|(candidates, _fresh)| {
+                    let socket = Self::bind_socket(&candidates[0], target.local_port)?;
+                    Self::establish(
+                        &registry,
+                        socket,
+                        &candidates,
+                        &identity,
+                        options.direct_timeout,
+                        // The identity is the one learned when the connection was first set up.
+                        // Re-reading it from this lookup would let a compromised service rotate in a
+                        // substitute on the retry, which is precisely the attack the original check
+                        // exists to stop.
+                        Some(target.expected),
+                    )
+                    .map_err(Error::Signaling)
+                });
+
+                match attempt {
+                    Ok(link) => {
+                        *link_slot.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                        Self::publish_state(&state, &observer, LinkState::Direct);
+                    }
+                    Err(e) => {
+                        *last_error.lock().unwrap() = Some(format!("reconnect failed: {e}"));
+                        Self::publish_state(&state, &observer, LinkState::Punching);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Moves the state and tells the observer, for transitions the supervisor drives.
+    ///
+    /// The compare-and-swap helpers are for the punch races, where "first one wins" is the rule. A
+    /// supervisor transition is unconditional: it is the only writer at that point.
+    fn publish_state(state: &Arc<AtomicU8>, observer: &StateObserver, next: LinkState) {
+        state.store(next.to_u8(), Ordering::SeqCst);
+        if let Some(cb) = observer.lock().unwrap().as_ref() {
+            cb(next);
+        }
+    }
+
+    /// Shuts the connection down: stops any supervisor, and releases the link and its socket.
+    ///
+    /// The socket is released here rather than left to a thread's exit because the next thing that
+    /// usually happens is that the machine comes back and rebinds the same port -- and a socket held
+    /// open "until the link happens to die" would make that fail with "address in use", which reads
+    /// like a network fault rather than a shutdown that had not finished.
+    ///
+    /// Idempotent.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        *self.link.lock().unwrap() = None;
+    }
+    /// Binds a UDP socket that can reach `first`.
+    ///
+    /// Shared by the first attempt and by every reconnect, so the two cannot disagree about family
+    /// or port.
+    fn bind_socket(first: &SocketAddr, local_port: u16) -> Result<UdpSocket, Error> {
+        UdpSocket::bind(SocketAddr::new(
+            if first.is_ipv6() {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
             local_port,
-            options,
-        )
+        ))
+        .map_err(Error::LocalSocket)
+    }
+
+    /// Opens a path to one of `candidates`, handshakes over it, and checks who answered.
+    ///
+    /// Factored out of the connect path because a reconnect runs exactly this again with candidates
+    /// re-fetched from signalling, and two copies of "punch, handshake, verify" would be two places
+    /// for the identity check to be forgotten -- the check that is the whole reason a signalling
+    /// server is safe to use at all.
+    ///
+    /// The caller supplies the socket because the handshake consumes it: the path that was opened
+    /// belongs to that socket's mapping, and a fresh socket is a different path. A retry must
+    /// therefore bind a new socket rather than reuse a dead one.
+    ///
+    /// Errors are strings because every failure here is destined for `Connection::last_error`, where
+    /// the user-facing question is "why did it not connect" and a typed error would be flattened
+    /// into text at that boundary anyway.
+    fn establish(
+        registry: &std::sync::Arc<nearlink_engine::PluginRegistry>,
+        socket: UdpSocket,
+        candidates: &[SocketAddr],
+        identity: &Identity,
+        budget: Duration,
+        expected_identity: Option<[u8; 32]>,
+    ) -> Result<nearlink_engine::Link, String> {
+        let env = nearlink_engine::NetworkEnvironment {
+            local_addresses: nearlink_engine::outbound_candidates(),
+            ipv6_usable: false,
+            isp: None,
+        };
+
+        // Finding a path is entirely the plugins' business: the registry runs every active puncher
+        // concurrently on one shared socket, and the first to open a NAT mapping wins.
+        let session = nearlink_engine::SessionId::random();
+        let Some(opened) =
+            nearlink_engine::race_punchers(registry, &env, &socket, candidates, session, budget)
+        else {
+            return Err(
+                "no plugin opened a path within the budget (see the plugin registry's health report for which techniques were tried)"
+                    .into(),
+            );
+        };
+
+        // Authenticating the peer is *not* pluggable. A plugin decides where to try; only the
+        // handshake decides whether whoever answered is who they claim to be.
+        let link = nearlink_engine::Link::handshake(socket, opened, &identity.inner, budget, session)
+            .map_err(|e| format!("the path to {opened} opened but the handshake failed: {e}"))?;
+
+        if let Some(expected) = expected_identity {
+            if link.peer_identity() != expected {
+                return Err(format!(
+                    "someone answered at {opened} but does not hold the identity the signalling service named"
+                ));
+            }
+        }
+        Ok(link)
     }
 
     /// Shared by `connect` and `connect_by_id`: owns the socket, races the candidates, and — when
@@ -574,16 +918,9 @@ impl Connection {
             Arc::new(Mutex::new(None));
         let observer: StateObserver = Arc::new(Mutex::new(None));
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
 
-        let socket = UdpSocket::bind(SocketAddr::new(
-            if candidates[0].is_ipv6() {
-                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
-                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            },
-            local_port,
-        ))
-        .map_err(Error::LocalSocket)?;
+        let socket = Self::bind_socket(&candidates[0], local_port)?;
 
         let worker_state = state.clone();
         let worker_link = link_slot.clone();
@@ -594,63 +931,21 @@ impl Connection {
         let registry = default_registry();
 
         std::thread::spawn(move || {
-            // Where this machine believes it can be reached. Prepared by the engine rather than by
-            // a plugin, because it describes the *environment* every plugin works in — the same
-            // division as `NetworkEnvironment` itself.
-            let env = nearlink_engine::NetworkEnvironment {
-                local_addresses: nearlink_engine::outbound_candidates(),
-                ipv6_usable: false,
-                isp: None,
-            };
-
-            // Finding a path is entirely the plugins' business: the registry runs every active
-            // puncher concurrently on one shared socket, and the first to open a NAT mapping wins.
-            let session = nearlink_engine::SessionId::random();
-            let Some(opened) = nearlink_engine::race_punchers(
+            match Self::establish(
                 &registry,
-                &env,
-                &socket,
+                socket,
                 &candidates,
-                session,
+                &identity,
                 budget,
-            ) else {
-                *worker_error.lock().unwrap() = Some(
-                    "no plugin opened a path within the budget (see the plugin registry's                      health report for which techniques were tried)"
-                        .into(),
-                );
-                Self::transition_if_still_punching(
-                    &worker_state,
-                    &worker_observer,
-                    LinkState::Disconnected,
-                );
-                return;
-            };
-
-            // Authenticating the peer is *not* pluggable. A plugin decides where to try; only the
-            // handshake decides whether whoever answered is who they claim to be.
-            match nearlink_engine::Link::handshake(socket, opened, &identity.inner, budget, session)
-            {
+                expected_identity,
+            ) {
                 Ok(link) => {
-                    if let Some(expected) = expected_identity {
-                        if link.peer_identity() != expected {
-                            *worker_error.lock().unwrap() = Some(format!(
-                                "someone answered at {opened} but does not hold the identity \n                                 the signalling service named"
-                            ));
-                            Self::transition_if_still_punching(
-                                &worker_state,
-                                &worker_observer,
-                                LinkState::Disconnected,
-                            );
-                            return;
-                        }
-                    }
                     if Self::claim_direct(&worker_state, &worker_observer) {
                         *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
                     }
                 }
-                Err(e) => {
-                    *worker_error.lock().unwrap() =
-                        Some(format!("the path to {opened} opened but the handshake failed: {e}"));
+                Err(message) => {
+                    *worker_error.lock().unwrap() = Some(message);
                     Self::transition_if_still_punching(
                         &worker_state,
                         &worker_observer,
@@ -660,7 +955,7 @@ impl Connection {
             }
         });
 
-        Ok(Self { peer, state, link: link_slot, observer, last_error })
+        Ok(Self { peer, state, link: link_slot, observer, last_error, stopped })
     }
 
     /// Waits for a peer to reach this device **by ID**, publishing its addresses through a
@@ -686,7 +981,7 @@ impl Connection {
     ) -> Result<Self, Error> {
         let peer = PeerId::new(peer_id);
         Self::publish(peer.as_str(), signaling_server, identity, local_port)?;
-        Self::start_listening(peer, identity.clone(), local_port, options)
+        Self::start_listening(peer, identity.clone(), local_port, options, Some(signaling_server))
     }
 
     /// Publishes this device's addresses and keeps the registration alive.
@@ -737,43 +1032,95 @@ impl Connection {
         identity: Identity,
         local_port: u16,
         options: ConnectOptions,
+        signaling: Option<SocketAddr>,
     ) -> Result<Self, Error> {
         let state = Arc::new(AtomicU8::new(LinkState::Punching.to_u8()));
         let link_slot: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>> =
             Arc::new(Mutex::new(None));
         let observer: StateObserver = Arc::new(Mutex::new(None));
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
 
-        let v6 = UdpSocket::bind(SocketAddr::new(
+        // Probe which families are usable, then release the ports so each round can bind its own.
+        // Two rounds cannot hold the same port, and holding a probe socket open would make every
+        // accept fail with "address in use" -- a failure that looks like a network problem.
+        let mut families = Vec::new();
+        for family in [
             std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            local_port,
-        ))
-        .ok();
-        let v4 = UdpSocket::bind(SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            local_port,
-        ))
-        .ok();
-        let sockets: Vec<UdpSocket> = [v6, v4].into_iter().flatten().collect();
-        if sockets.is_empty() {
+        ] {
+            if UdpSocket::bind(SocketAddr::new(family, local_port)).is_ok() {
+                families.push(family);
+            }
+        }
+        if families.is_empty() {
             return Err(Error::LocalSocket(std::io::Error::new(
                 std::io::ErrorKind::AddrNotAvailable,
                 "could not bind the port on IPv6 or IPv4",
             )));
         }
 
-        for socket in sockets {
+        // One thread per address family, each re-arming for as long as the connection lives.
+        //
+        // Accepting once -- which is what this did first -- makes the controlled machine a one-shot:
+        // after any drop, nobody can reach it again, so a caller's reconnect finds a peer that is
+        // registered, published, and silent. The machine being controlled is the one that has to sit
+        // still for days, so it is also the one that must come back without anyone touching it.
+        for family in families {
             let identity = identity.clone();
             let worker_state = state.clone();
             let worker_link = link_slot.clone();
             let worker_observer = observer.clone();
             let worker_error = last_error.clone();
+            let worker_stopped = stopped.clone();
             let budget = options.direct_timeout;
-            std::thread::spawn(move || {
+            let policy = options.reconnect;
+            let peer_id = peer.as_str().to_owned();
+            let signaling = signaling;
+            std::thread::spawn(move || loop {
+                if worker_stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                // A fresh socket per round: `accept` consumes the socket, and after a drop the old
+                // mapping is dead anyway -- the same reason a reconnect never reuses one.
+                let Ok(socket) = UdpSocket::bind(SocketAddr::new(family, local_port)) else {
+                    return;
+                };
+
                 match nearlink_engine::Link::accept(socket, &identity.inner, budget) {
                     Ok(link) => {
+                        let shared = Arc::new(Mutex::new(link));
                         if Self::claim_direct(&worker_state, &worker_observer) {
-                            *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                            *worker_link.lock().unwrap() = Some(shared.clone());
+                        }
+
+                        // Hold the link until it dies. The application reads it -- that is the
+                        // documented contract, and a link nobody reads stops answering -- so this
+                        // thread only watches for the moment to re-arm.
+                        // Checked in slices rather than in one long call: `stop` must release the
+                        // socket promptly, and a single probe that sleeps the whole interval would
+                        // hold it for that long after the caller asked for shutdown.
+                        while !worker_stopped.load(Ordering::SeqCst) {
+                            let slice = policy.probe_interval.min(Duration::from_millis(100));
+                            if Self::link_is_dead(&shared, slice, policy.probe_timeout) {
+                                break;
+                            }
+                        }
+
+                        if worker_stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+
+                        // The link is gone. Say so, then go back to waiting: the peer will try
+                        // again, and it must find someone listening when it does.
+                        *worker_link.lock().unwrap() = None;
+                        Self::publish_state(&worker_state, &worker_observer, LinkState::Punching);
+
+                        // Refresh our registration on the way past. A registration expires, and a
+                        // peer that cannot find us is unreachable however healthy our socket is.
+                        if let Some(server) = signaling {
+                            let _ = Self::publish(&peer_id, server, &identity, local_port);
                         }
                     }
                     Err(e) => {
@@ -787,12 +1134,24 @@ impl Connection {
                             &worker_observer,
                             LinkState::Disconnected,
                         );
+                        // Re-arm rather than give up: an idle listener that stopped after one
+                        // timeout would be unreachable for the rest of its life.
+                        if worker_stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
                     }
                 }
             });
         }
 
-        Ok(Self { peer, state, link: link_slot, observer, last_error })
+        Ok(Self {
+            peer,
+            state,
+            link: link_slot,
+            observer,
+            last_error,
+            stopped,
+        })
     }
 
     /// Why the last connection attempt failed.
@@ -968,7 +1327,11 @@ mod tests {
     fn an_unreachable_peer_ends_disconnected_rather_than_hanging() {
         // The property that matters for a UI: a failed attempt terminates.
         let candidates: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap()];
-        let options = ConnectOptions { direct_timeout: Duration::from_millis(400), local_port: 0 };
+        let options = ConnectOptions {
+            direct_timeout: Duration::from_millis(400),
+            local_port: 0,
+            ..Default::default()
+        };
         let conn = Connection::connect("123", &candidates, options).expect("starts");
         assert_eq!(conn.state(), LinkState::Punching, "returns immediately, still punching");
 

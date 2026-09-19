@@ -26,6 +26,7 @@ use nearlink_protocol::{
 };
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -132,6 +133,14 @@ pub struct Link {
     /// perfectly measured path. That is the same mistake as reading an unverified check as a
     /// failed one, and it is worth spending a sentinel to avoid.
     rtt_us: AtomicU64,
+    /// Payloads that arrived while the caller was waiting for a control reply.
+    ///
+    /// A liveness probe has to read the socket to see its own Pong, and on a shared socket that
+    /// means it also sees the peer's data. Discarding what it sees is the obvious implementation and
+    /// the wrong one: the connection would lose exactly the messages the probe exists to protect,
+    /// and the loss would be invisible -- the application would simply never receive them. So
+    /// payloads are queued here and handed over by the next `recv`.
+    inbox: Mutex<VecDeque<Vec<u8>>>,
 }
 
 /// Sentinel for "round-trip time has never been measured".
@@ -503,6 +512,7 @@ impl Link {
             received: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             rtt_us: AtomicU64::new(RTT_UNMEASURED),
+            inbox: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -532,11 +542,50 @@ impl Link {
         Ok(())
     }
 
+    /// Decrypts and validates an application payload.
+    ///
+    /// Shared by `recv` and by the liveness probe so that neither can skip the replay check or
+    /// miscount what it dropped. Returns `None` for anything that is not authenticated application
+    /// data belonging to this session, having already counted the reason.
+    fn accept_data(&self, msg: Message) -> Option<Vec<u8>> {
+        let Message::Data { session, seq, nonce, ciphertext } = msg else {
+            return None;
+        };
+        if session != self.session {
+            return None;
+        }
+        let counter = seq as u64;
+        match self.key.open(counter, &nonce, &ciphertext) {
+            Ok(plain) => {
+                let mut highest = self.highest_seq.lock().unwrap();
+                if seq < *highest {
+                    // Replay, or reordering beyond what is tolerated. Counted separately from an
+                    // auth failure: the packet was genuine, it just arrived twice.
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                *highest = seq;
+                drop(highest);
+                self.received.fetch_add(1, Ordering::Relaxed);
+                Some(plain)
+            }
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     /// Waits for application data.
     ///
     /// Returns `Ok(None)` on timeout — a quiet link is normal, not an error, and a caller that
     /// treats it as one will tear down perfectly healthy sessions.
     pub fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, LinkError> {
+        // Anything the liveness probe collected first: it arrived earlier, so handing it over first
+        // keeps the order the peer sent it in.
+        if let Some(queued) = self.inbox.lock().unwrap().pop_front() {
+            return Ok(Some(queued));
+        }
         self.socket.set_read_timeout(Some(timeout))?;
         loop {
             match Self::recv_message_raw(&self.socket)? {
@@ -551,30 +600,14 @@ impl Link {
                         continue;
                     };
                     match msg {
-                        Message::Data { session, seq, nonce, ciphertext }
-                            if session == self.session =>
-                        {
-                            let counter = seq as u64;
-                            match self.key.open(counter, &nonce, &ciphertext) {
-                                Ok(plain) => {
-                                    let mut highest = self.highest_seq.lock().unwrap();
-                                    if seq < *highest {
-                                        // Replay or reordering beyond what we tolerate. Counted
-                                        // separately from an auth failure: the packet was genuine,
-                                        // it just arrived twice.
-                                        self.rejected.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    *highest = seq;
-                                    drop(highest);
-                                    self.received.fetch_add(1, Ordering::Relaxed);
-                                    return Ok(Some(plain));
-                                }
-                                Err(_) => {
-                                    self.rejected.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
+                        // Moved rather than cloned into the shared validator: the message is not
+                        // Clone, and making it Clone to satisfy one call site would be paying for
+                        // the whole enum.
+                        data @ Message::Data { .. } => {
+                            if let Some(plain) = self.accept_data(data) {
+                                return Ok(Some(plain));
                             }
+                            continue;
                         }
                         Message::Ping { session, token } if session == self.session => {
                             let _ = self.socket.send_to(
@@ -625,7 +658,16 @@ impl Link {
                                 .socket
                                 .send_to(&Message::Pong { session, token }.encode(), self.peer);
                         }
-                        _ => {}
+                        // Application data that arrived while we waited: keep it for the next
+                        // `recv` rather than dropping it. See the `inbox` field.
+                        Ok(msg) => {
+                            if let Some(plain) = self.accept_data(msg) {
+                                self.inbox.lock().unwrap().push_back(plain);
+                            }
+                        }
+                        Err(_) => {
+                            self.rejected.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 Ok(None) => return Err(LinkError::NoPathWithinBudget),
@@ -925,6 +967,45 @@ mod tests {
             Some(&b"both-initiated"[..]),
             "the two ends must have derived the same key, which requires the same session"
         );
+    }
+
+    #[test]
+    fn a_liveness_probe_keeps_application_data_for_the_next_recv() {
+        // The probe has to read the socket to see its own Pong, and on a shared socket that means it
+        // also sees the peer's data. The obvious implementation drops what it sees, which loses
+        // exactly the traffic the probe exists to protect -- silently, because the application
+        // simply never receives it and blames the peer.
+        //
+        // Deterministic rather than timing-dependent: the payload is sent *before* the probe starts,
+        // so it is already sitting in the socket when the probe reads. The peer never answers the
+        // probe's Ping (it is not reading), so the probe times out -- and the payload must still be
+        // waiting afterwards.
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+
+        let responder = thread::spawn(move || {
+            let link = Link::accept(sb, &id_b, Duration::from_secs(5)).expect("accept");
+            link.send(b"sent-during-probe").expect("send");
+            // Hold the link open while staying out of the way: no recv, so the probe's Ping goes
+            // unanswered and the probe must time out.
+            thread::sleep(Duration::from_secs(2));
+            link
+        });
+
+        let link_a = Link::connect(sa, addr_b, &id_a, Duration::from_secs(5)).expect("connect");
+        assert!(
+            link_a.measure_rtt(Duration::from_millis(300)).is_err(),
+            "nobody answers the ping, so the probe must report failure"
+        );
+
+        let got = link_a
+            .recv(Duration::from_secs(2))
+            .expect("recv")
+            .expect("the payload that arrived during the probe must still be delivered");
+        assert_eq!(got, b"sent-during-probe");
+        responder.join().unwrap();
     }
 
     #[test]

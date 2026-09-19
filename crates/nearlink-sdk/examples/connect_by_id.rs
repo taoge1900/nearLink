@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = ConnectOptions {
         direct_timeout: Duration::from_secs(4),
         local_port: 0,
+        ..Default::default()
     };
 
     // The machine that is "there": publishes itself under an id and waits.
