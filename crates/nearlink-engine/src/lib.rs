@@ -45,10 +45,12 @@
 
 #![deny(missing_docs)]
 
+pub mod candidates;
 pub mod crypto;
 pub mod link;
 
-pub use crypto::{CryptoError, Identity, SessionKey, SharedSecret};
+pub use candidates::{outbound_candidates, with_port};
+pub use crypto::{CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};
 pub use link::{
     order_candidates, Link, LinkError, LinkMetrics, LinkState, PUNCH_INTERVAL,
 };

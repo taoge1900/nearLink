@@ -19,8 +19,10 @@
 //! handshake that follows is not ceremony: completing it in both directions is the real proof, and
 //! the round-trip measurement taken during it is the first honest number we have about the path.
 
-use crate::crypto::{CryptoError, Identity, SessionKey};
-use nearlink_protocol::{Candidate, Message, SessionId, MAX_PAYLOAD};
+use crate::crypto::{CryptoError, EphemeralKey, Identity, SessionKey};
+use nearlink_protocol::{
+    Candidate, HandshakeRole, Message, SessionId, IDENTITY_KEY_LEN, MAX_PAYLOAD,
+};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,6 +108,13 @@ pub struct Link {
     peer: SocketAddr,
     session: SessionId,
     key: SessionKey,
+    /// The peer's long-term identity key, as verified during the handshake.
+    ///
+    /// Exposed because it is the trust anchor the caller needs: "first connection establishes
+    /// trust in this key" only means something if the caller can *see* the key and remember it.
+    /// An engine that verified a signature and then threw the identity away would have done the
+    /// work and kept none of the value.
+    peer_identity: [u8; IDENTITY_KEY_LEN],
     state: LinkState,
     /// Monotonic send counter: the AES-GCM nonce source. See `crypto::SessionKey::seal`.
     send_counter: AtomicU64,
@@ -155,31 +164,64 @@ impl Link {
             return Err(LinkError::NoPathWithinBudget);
         }
 
-        // Phase 2: handshake. The initiator offers its key first.
-        let my_public = identity.public_key();
-        socket.send_to(&Message::Hello { session, ephemeral: my_public }.encode(), peer)?;
+        // Phase 2: handshake.
+        //
+        // The initiator offers an *ephemeral* key (thrown away with the session — this is what
+        // makes the session unreadable even if the identity key is stolen later) signed by its
+        // *long-term* identity (which is what proves it is the device the user expects, and closes
+        // the man-in-the-middle that an unsigned exchange would leave open).
+        let ephemeral = EphemeralKey::generate();
+        let signature =
+            identity.sign_handshake(HandshakeRole::Initiator, &session, &ephemeral.public_key());
+        socket.send_to(
+            &Message::Hello {
+                session,
+                ephemeral: ephemeral.public_key(),
+                identity: identity.public_key(),
+                signature,
+            }
+            .encode(),
+            peer,
+        )?;
 
-        let mut key = None;
-        while Instant::now() < deadline && key.is_none() {
+        let mut established = None;
+        while Instant::now() < deadline && established.is_none() {
             match Self::recv_message(&socket, Some(session)) {
-                Ok(Some(Message::HelloAck { ephemeral, .. })) => {
-                    let shared = identity
-                        .diffie_hellman(&ephemeral)
+                Ok(Some(Message::HelloAck {
+                    ephemeral: their_ephemeral,
+                    identity: their_identity,
+                    signature: their_signature,
+                    ..
+                })) => {
+                    if !Identity::verify_handshake(
+                        &their_identity,
+                        HandshakeRole::Responder,
+                        &session,
+                        &their_ephemeral,
+                        &their_signature,
+                    ) {
+                        // Refuse rather than continue unauthenticated. A handshake that silently
+                        // drops its authentication is worse than one that fails: the caller would
+                        // believe it holds a link to the peer it asked for.
+                        return Err(LinkError::Crypto(CryptoError::BadSignature));
+                    }
+                    let shared = ephemeral
+                        .diffie_hellman(&their_ephemeral)
                         .ok_or(LinkError::UnacceptablePeerKey)?;
-                    key = Some(shared.derive_session_key(&session));
+                    established = Some((shared.derive_session_key(&session), their_identity));
                 }
                 Ok(Some(Message::PunchAck { .. })) | Ok(None) => {
-                    // Keep the mapping alive while waiting for the peer's ack: a NAT that has not
-                    // yet seen return traffic is within its rights to drop the mapping.
+                    // Keep the mapping alive while waiting: a NAT that has not yet seen return
+                    // traffic is within its rights to drop the mapping.
                     socket.send_to(&Message::Punch { session }.encode(), peer)?;
                 }
                 Ok(Some(_)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let key = key.ok_or(LinkError::NoPathWithinBudget)?;
+        let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
 
-        Ok(Self::new(socket, peer, session, key))
+        Ok(Self::new(socket, peer, session, key, peer_identity))
     }
 
     /// Accepts a link from whoever reaches this socket first.
@@ -206,20 +248,46 @@ impl Link {
             }
         };
 
-        // Phase 2: complete the handshake.
-        let my_public = identity.public_key();
-        let mut key = None;
+        // Phase 2: complete the handshake, verifying the initiator's signature before we commit
+        // anything to it.
+        let ephemeral = EphemeralKey::generate();
+        let mut established = None;
         while Instant::now() < deadline {
             match Self::recv_message(&socket, Some(session)) {
-                Ok(Some(Message::Hello { ephemeral, .. })) => {
-                    let shared = identity
-                        .diffie_hellman(&ephemeral)
+                Ok(Some(Message::Hello {
+                    ephemeral: their_ephemeral,
+                    identity: their_identity,
+                    signature: their_signature,
+                    ..
+                })) => {
+                    if !Identity::verify_handshake(
+                        &their_identity,
+                        HandshakeRole::Initiator,
+                        &session,
+                        &their_ephemeral,
+                        &their_signature,
+                    ) {
+                        return Err(LinkError::Crypto(CryptoError::BadSignature));
+                    }
+                    let shared = ephemeral
+                        .diffie_hellman(&their_ephemeral)
                         .ok_or(LinkError::UnacceptablePeerKey)?;
-                    key = Some(shared.derive_session_key(&session));
+                    let signature = identity.sign_handshake(
+                        HandshakeRole::Responder,
+                        &session,
+                        &ephemeral.public_key(),
+                    );
                     socket.send_to(
-                        &Message::HelloAck { session, ephemeral: my_public }.encode(),
+                        &Message::HelloAck {
+                            session,
+                            ephemeral: ephemeral.public_key(),
+                            identity: identity.public_key(),
+                            signature,
+                        }
+                        .encode(),
                         peer,
                     )?;
+                    established = Some((shared.derive_session_key(&session), their_identity));
                     break;
                 }
                 Ok(Some(Message::Punch { .. })) => {
@@ -229,17 +297,24 @@ impl Link {
                 Err(e) => return Err(e.into()),
             }
         }
-        let key = key.ok_or(LinkError::NoPathWithinBudget)?;
+        let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
 
-        Ok(Self::new(socket, peer, session, key))
+        Ok(Self::new(socket, peer, session, key, peer_identity))
     }
 
-    fn new(socket: UdpSocket, peer: SocketAddr, session: SessionId, key: SessionKey) -> Self {
+    fn new(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        session: SessionId,
+        key: SessionKey,
+        peer_identity: [u8; IDENTITY_KEY_LEN],
+    ) -> Self {
         Self {
             socket,
             peer,
             session,
             key,
+            peer_identity,
             state: LinkState::Direct,
             send_counter: AtomicU64::new(0),
             highest_seq: Mutex::new(0),
@@ -376,6 +451,15 @@ impl Link {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// The peer's long-term identity key, verified during the handshake.
+    ///
+    /// This — not the address — is what identifies the peer. A caller that stores it on first
+    /// connect and compares on later ones gets the property the product promises: the same peer,
+    /// or a refusal. Addresses change; identities do not.
+    pub fn peer_identity(&self) -> [u8; IDENTITY_KEY_LEN] {
+        self.peer_identity
     }
 
     /// Current state.

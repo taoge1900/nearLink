@@ -34,13 +34,56 @@ use std::fmt;
 use std::net::SocketAddr;
 
 /// Current wire version. Bump on any incompatible change to an existing message.
-pub const WIRE_VERSION: u8 = 1;
+///
+/// v2 added the identity key and handshake signature to `Hello`/`HelloAck` (forward secrecy and
+/// authentication). v1 peers are refused rather than tolerated: a handshake that silently loses
+/// its authentication is worse than one that does not happen.
+pub const WIRE_VERSION: u8 = 2;
 
 /// Length of a session id, in bytes. Random per connection attempt, never reused.
 pub const SESSION_ID_LEN: usize = 16;
 
-/// Length of a public key (X25519), in bytes.
+/// Length of an X25519 public key (or ephemeral key), in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
+
+/// Length of an Ed25519 public key (a device's long-term identity), in bytes.
+pub const IDENTITY_KEY_LEN: usize = 32;
+
+/// Length of an Ed25519 signature, in bytes.
+pub const SIGNATURE_LEN: usize = 64;
+
+/// Which side of the handshake a signature belongs to.
+///
+/// Carried inside the signed bytes so that a peer cannot be tricked into accepting its own
+/// `Hello` reflected back at it as a `HelloAck`. Without the distinction the two messages differ
+/// only in kind byte, which is *not* signed — so the signature would still verify, and the
+/// reflection would make both sides believe they had completed a handshake with each other when
+/// they had only talked to themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HandshakeRole {
+    /// The initiator's `Hello`.
+    Initiator = 1,
+    /// The responder's `HelloAck`.
+    Responder = 2,
+}
+
+/// Builds the exact byte string a handshake signature covers.
+///
+/// One function, used by both the signer and the verifier, because "what exactly is signed" is the
+/// kind of detail that silently drifts when it is written twice — and a signature over the wrong
+/// bytes either fails to verify (mild) or verifies something weaker than intended (not mild).
+pub fn handshake_signed_bytes(
+    role: HandshakeRole,
+    session: &SessionId,
+    ephemeral: &[u8; PUBLIC_KEY_LEN],
+) -> [u8; 1 + SESSION_ID_LEN + PUBLIC_KEY_LEN] {
+    let mut buf = [0u8; 1 + SESSION_ID_LEN + PUBLIC_KEY_LEN];
+    buf[0] = role as u8;
+    buf[1..1 + SESSION_ID_LEN].copy_from_slice(&session.0);
+    buf[1 + SESSION_ID_LEN..].copy_from_slice(ephemeral);
+    buf
+}
 
 /// Maximum payload carried by one data message.
 ///
@@ -130,11 +173,20 @@ pub enum Message {
         session: SessionId,
     },
     /// Handshake opening.
+    ///
+    /// Carries both an **ephemeral** X25519 key (which provides forward secrecy — it is discarded
+    /// when the session ends, so a later compromise of the long-term key cannot decrypt this
+    /// session) and the **long-term** Ed25519 identity, whose signature over the ephemeral key
+    /// proves the sender holds the identity it claims.
     Hello {
         /// Session being established.
         session: SessionId,
         /// Initiator's ephemeral X25519 public key.
         ephemeral: [u8; PUBLIC_KEY_LEN],
+        /// Initiator's long-term Ed25519 public key.
+        identity: [u8; IDENTITY_KEY_LEN],
+        /// Signature over `handshake_signed_bytes(Initiator, session, ephemeral)`.
+        signature: [u8; SIGNATURE_LEN],
     },
     /// Handshake reply.
     HelloAck {
@@ -142,6 +194,10 @@ pub enum Message {
         session: SessionId,
         /// Responder's ephemeral X25519 public key.
         ephemeral: [u8; PUBLIC_KEY_LEN],
+        /// Responder's long-term Ed25519 public key.
+        identity: [u8; IDENTITY_KEY_LEN],
+        /// Signature over `handshake_signed_bytes(Responder, session, ephemeral)`.
+        signature: [u8; SIGNATURE_LEN],
     },
     /// Encrypted payload.
     Data {
@@ -228,15 +284,19 @@ impl Message {
                 out.push(Kind::PunchAck as u8);
                 out.extend_from_slice(&session.0);
             }
-            Self::Hello { session, ephemeral } => {
+            Self::Hello { session, ephemeral, identity, signature } => {
                 out.push(Kind::Hello as u8);
                 out.extend_from_slice(&session.0);
                 out.extend_from_slice(ephemeral);
+                out.extend_from_slice(identity);
+                out.extend_from_slice(signature);
             }
-            Self::HelloAck { session, ephemeral } => {
+            Self::HelloAck { session, ephemeral, identity, signature } => {
                 out.push(Kind::HelloAck as u8);
                 out.extend_from_slice(&session.0);
                 out.extend_from_slice(ephemeral);
+                out.extend_from_slice(identity);
+                out.extend_from_slice(signature);
             }
             Self::Data { session, seq, nonce, ciphertext } => {
                 out.push(Kind::Data as u8);
@@ -294,10 +354,20 @@ impl Message {
             Kind::Hello => Self::Hello {
                 session: session(body)?,
                 ephemeral: take::<PUBLIC_KEY_LEN>(body, SESSION_ID_LEN)?,
+                identity: take::<IDENTITY_KEY_LEN>(body, SESSION_ID_LEN + PUBLIC_KEY_LEN)?,
+                signature: take::<SIGNATURE_LEN>(
+                    body,
+                    SESSION_ID_LEN + PUBLIC_KEY_LEN + IDENTITY_KEY_LEN,
+                )?,
             },
             Kind::HelloAck => Self::HelloAck {
                 session: session(body)?,
                 ephemeral: take::<PUBLIC_KEY_LEN>(body, SESSION_ID_LEN)?,
+                identity: take::<IDENTITY_KEY_LEN>(body, SESSION_ID_LEN + PUBLIC_KEY_LEN)?,
+                signature: take::<SIGNATURE_LEN>(
+                    body,
+                    SESSION_ID_LEN + PUBLIC_KEY_LEN + IDENTITY_KEY_LEN,
+                )?,
             },
             Kind::Data => {
                 let session = session(body)?;
@@ -368,8 +438,18 @@ mod tests {
         let messages = vec![
             Message::Punch { session: sid(1) },
             Message::PunchAck { session: sid(2) },
-            Message::Hello { session: sid(3), ephemeral: [7u8; PUBLIC_KEY_LEN] },
-            Message::HelloAck { session: sid(4), ephemeral: [8u8; PUBLIC_KEY_LEN] },
+            Message::Hello {
+                session: sid(3),
+                ephemeral: [7u8; PUBLIC_KEY_LEN],
+                identity: [11u8; IDENTITY_KEY_LEN],
+                signature: [13u8; SIGNATURE_LEN],
+            },
+            Message::HelloAck {
+                session: sid(4),
+                ephemeral: [8u8; PUBLIC_KEY_LEN],
+                identity: [12u8; IDENTITY_KEY_LEN],
+                signature: [14u8; SIGNATURE_LEN],
+            },
             Message::Data {
                 session: sid(5),
                 seq: 42,

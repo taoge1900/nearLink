@@ -9,5 +9,6 @@ rust-version.workspace = true
 
 [dependencies]
 nearlink-engine = { path = "../nearlink-engine" }
+nearlink-signaling = { path = "../nearlink-signaling" }
 serde = { workspace = true }
 serde_json = { workspace = true }

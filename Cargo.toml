@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nearlink-protocol",
     "crates/nearlink-engine",
+    "crates/nearlink-signaling",
     "crates/nearlink-sdk",
     "crates/nearlink-mcp",
 ]

@@ -93,6 +93,52 @@ impl fmt::Display for PeerId {
     }
 }
 
+/// A device's long-term identity.
+///
+/// A wrapper rather than a re-export: the engine's identity type must not appear in this crate's
+/// public API, or extracting the engine into a closed binary later would silently become an API
+/// break. Callers persist it; see [`Identity::to_pkcs8`].
+///
+/// Losing this is losing the device's identity — a peer that trusted the old key will refuse the
+/// new one. That is the intended behaviour, and the reason the encoding is the standard PKCS#8
+/// rather than something bespoke: the one piece of state a user must never lose should be
+/// recoverable with ordinary tools.
+#[derive(Clone)]
+pub struct Identity {
+    inner: nearlink_engine::Identity,
+}
+
+impl Identity {
+    /// Generates a new identity.
+    pub fn generate() -> Self {
+        Self { inner: nearlink_engine::Identity::generate() }
+    }
+
+    /// Loads an identity from its PKCS#8 encoding.
+    pub fn from_pkcs8(bytes: &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            inner: nearlink_engine::Identity::from_pkcs8(bytes).map_err(Error::Identity)?,
+        })
+    }
+
+    /// The PKCS#8 bytes, for persistence.
+    pub fn to_pkcs8(&self) -> Vec<u8> {
+        self.inner.to_pkcs8()
+    }
+
+    /// The public half — what a peer sees, and what it remembers to recognise this device again.
+    pub fn public_key(&self) -> [u8; 32] {
+        self.inner.public_key()
+    }
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Only the public half; the private half never reaches any output.
+        write!(f, "Identity(public={})", self.public_key().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+}
+
 /// How the caller wants the link established.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -191,6 +237,20 @@ pub enum Error {
     NotConnected,
     /// The payload is larger than one datagram can carry.
     PayloadTooLarge,
+    /// The signalling service could not be reached or refused the request.
+    Signaling(String),
+    /// The peer is not currently registered with the signalling service.
+    ///
+    /// Distinct from [`Error::Signaling`]: "that peer is offline" is a normal answer the user can
+    /// act on, while a signalling failure means the service itself is the problem.
+    PeerOffline,
+    /// The peer that completed the handshake is not the identity the signalling service named.
+    ///
+    /// This is the check that makes a compromised signalling server useless: it can lie about
+    /// where a peer is, but it cannot produce a signature for an identity it does not hold.
+    IdentityMismatch,
+    /// A stored identity could not be read.
+    Identity(nearlink_engine::CryptoError),
 }
 
 impl fmt::Display for Error {
@@ -201,6 +261,12 @@ impl fmt::Display for Error {
             Self::NoDirectPath => f.write_str("no direct path was found"),
             Self::NotConnected => f.write_str("the link is not connected"),
             Self::PayloadTooLarge => f.write_str("payload exceeds one datagram"),
+            Self::Signaling(msg) => write!(f, "signalling failed: {msg}"),
+            Self::PeerOffline => f.write_str("the peer is not currently online"),
+            Self::IdentityMismatch => {
+                f.write_str("the peer's identity is not the one the signalling service named")
+            }
+            Self::Identity(e) => write!(f, "identity error: {e}"),
         }
     }
 }
@@ -223,6 +289,13 @@ pub struct Connection {
     state: Arc<AtomicU8>,
     link: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>>,
     observer: StateObserver,
+    /// Why the last attempt failed, if it did.
+    ///
+    /// Kept because "Disconnected" on its own is useless to everyone: the user cannot tell a
+    /// firewall from a wrong id from a peer that is simply off, and neither can whoever they ask
+    /// for help. The engine knows the difference; throwing it away at the API boundary is how that
+    /// knowledge gets lost.
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Connection {
@@ -231,6 +304,15 @@ impl Connection {
     /// **Returns immediately.** The punch, the handshake and the retry logic run on a background
     /// thread; a caller that blocked here would freeze its UI on every slow network. Watch
     /// [`Connection::on_state_change`] for progress, or poll [`Connection::state`].
+    ///
+    /// This entry point takes addresses directly, which means it **cannot verify who answers**:
+    /// it has no expected identity to compare against, so a link established this way is encrypted
+    /// to whoever holds the matching key, not necessarily to the peer the user had in mind. Use it
+    /// when the caller already knows the address is the peer's (a LAN session, a test), and
+    /// [`Connection::connect_by_id`] when the address came from somewhere that could be wrong.
+    ///
+    /// The identity is likewise generated per call, so a peer that remembers this device will not
+    /// recognise it next time. Both differences disappear with `connect_by_id`.
     pub fn connect(
         peer: impl Into<String>,
         candidates: &[SocketAddr],
@@ -239,56 +321,14 @@ impl Connection {
         if candidates.is_empty() {
             return Err(Error::NoCandidates);
         }
-        let peer = PeerId::new(peer);
-        let state = Arc::new(AtomicU8::new(LinkState::Punching.to_u8()));
-        let link_slot: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>> =
-            Arc::new(Mutex::new(None));
-        let observer: StateObserver = Arc::new(Mutex::new(None));
-
-        let socket = UdpSocket::bind(SocketAddr::new(
-            if candidates[0].is_ipv6() {
-                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
-                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            },
+        Self::start_punch(
+            PeerId::new(peer),
+            candidates.to_vec(),
+            None,
+            Identity::generate(),
             options.local_port,
-        ))
-        .map_err(Error::LocalSocket)?;
-
-        let identity = nearlink_engine::Identity::generate();
-        let worker_state = state.clone();
-        let worker_link = link_slot.clone();
-        let worker_observer = observer.clone();
-        let budget = options.direct_timeout;
-        let peers = candidates.to_vec();
-
-        std::thread::spawn(move || {
-            let mut outcome = None;
-            for candidate in peers {
-                // Each attempt works through a handle onto the *same* underlying socket, so every
-                // candidate is probed from one local port. That is not an optimisation: a NAT opens
-                // one mapping per local port, so probing five candidates from five ports asks the
-                // NAT to open five holes and multiplies the ways the attempt can fail. One port,
-                // one mapping, five destinations.
-                let Ok(handle) = socket.try_clone() else {
-                    break;
-                };
-                if let Ok(link) =
-                    nearlink_engine::Link::connect(handle, candidate, &identity, budget)
-                {
-                    outcome = Some(link);
-                    break;
-                }
-            }
-            let Some(link) = outcome else {
-                Self::transition(&worker_state, &worker_observer, LinkState::Disconnected);
-                return;
-            };
-            *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
-            Self::transition(&worker_state, &worker_observer, LinkState::Direct);
-        });
-
-        Ok(Self { peer, state, link: link_slot, observer })
+            options,
+        )
     }
 
     /// Waits for an inbound link on `local_port`, on **both** address families.
@@ -318,11 +358,253 @@ impl Connection {
         local_port: u16,
         options: ConnectOptions,
     ) -> Result<Self, Error> {
-        let peer = PeerId::new(peer);
+        // A per-call identity: this entry point has no identity to offer, so a peer that remembers
+        // this device will not recognise it next time. Use `listen_by_id` for the real case.
+        Self::start_listening(PeerId::new(peer), Identity::generate(), local_port, options)
+    }
+
+    /// Connects to a peer **by ID**, using a signalling server to find it.
+    ///
+    /// This is the call the product is built around — the blueprint's `Connect(PeerID)`. The caller
+    /// supplies its own id, the peer's id, and a server address; publishing its own addresses,
+    /// looking the peer up, punching, and authenticating all happen underneath.
+    ///
+    /// `local_id` is this device's own id. It is a separate parameter because confusing the two is
+    /// not a hypothetical: registering under the *peer's* id overwrites the peer's registration
+    /// with our own addresses, so the lookup returns ourselves and the attempt becomes a machine
+    /// trying to connect to itself — which surfaces as a punch failure, at the far end of the
+    /// code from the mistake.
+    ///
+    /// **The signalling server is not trusted.** It is asked where the peer is, and its answer is
+    /// used as a *hint*: the handshake then proves that whoever answered at those addresses holds
+    /// the private key for the identity the server named. If it does not, the attempt fails rather
+    /// than connecting to whoever the server decided to introduce. A compromised signalling
+    /// service can therefore deny service and learn who talks to whom, but it cannot silently
+    /// substitute itself for a peer.
+    ///
+    /// Returns as soon as the lookup succeeds; the punch runs on a background thread.
+    pub fn connect_by_id(
+        local_id: impl Into<String>,
+        peer_id: impl Into<String>,
+        signaling_server: SocketAddr,
+        identity: &Identity,
+        local_port: u16,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let peer = PeerId::new(peer_id);
+
+        // Publish where *we* can be reached, so the peer can punch back. Without this the attempt
+        // is one-sided and only works when the peer's NAT happens to be open.
+        let my_candidates =
+            nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
+        let registration = nearlink_signaling::Registration {
+            peer_id: local_id.into(),
+            identity: identity.public_key().to_vec(),
+            candidates: my_candidates,
+        };
+        let mut client = nearlink_signaling::Client::connect(signaling_server)
+            .map_err(|e| Error::Signaling(e.to_string()))?;
+        client
+            .register(&registration)
+            .map_err(|e| Error::Signaling(e.to_string()))?;
+
+        let their = match client
+            .lookup(peer.as_str())
+            .map_err(|e| Error::Signaling(e.to_string()))?
+        {
+            nearlink_signaling::Response::Peer { registration } => registration,
+            nearlink_signaling::Response::NotFound => return Err(Error::PeerOffline),
+            nearlink_signaling::Response::Error { message } => return Err(Error::Signaling(message)),
+            other => {
+                return Err(Error::Signaling(format!("unexpected response: {other:?}")));
+            }
+        };
+
+        if their.candidates.is_empty() {
+            // The peer published nothing to punch toward. Refusing now beats spending the whole
+            // budget discovering it.
+            return Err(Error::NoCandidates);
+        }
+        let expected: [u8; 32] = their
+            .identity
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Signaling("the service returned a malformed identity".into()))?;
+
+        Self::start_punch(
+            peer,
+            their.candidates,
+            Some(expected),
+            identity.clone(),
+            local_port,
+            options,
+        )
+    }
+
+    /// Shared by `connect` and `connect_by_id`: owns the socket, races the candidates, and — when
+    /// an identity to expect was supplied — refuses anything that answers with a different one.
+    fn start_punch(
+        peer: PeerId,
+        candidates: Vec<SocketAddr>,
+        expected_identity: Option<[u8; 32]>,
+        identity: Identity,
+        local_port: u16,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
         let state = Arc::new(AtomicU8::new(LinkState::Punching.to_u8()));
         let link_slot: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>> =
             Arc::new(Mutex::new(None));
         let observer: StateObserver = Arc::new(Mutex::new(None));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let socket = UdpSocket::bind(SocketAddr::new(
+            if candidates[0].is_ipv6() {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            },
+            local_port,
+        ))
+        .map_err(Error::LocalSocket)?;
+
+        let worker_state = state.clone();
+        let worker_link = link_slot.clone();
+        let worker_observer = observer.clone();
+        let worker_error = last_error.clone();
+        let budget = options.direct_timeout;
+
+        std::thread::spawn(move || {
+            let mut last_failure: Option<String> = None;
+            for candidate in candidates {
+                // Every attempt works through a handle onto the *same* underlying socket, so all
+                // candidates are probed from one local port. A NAT opens one mapping per local
+                // port, so probing five candidates from five ports asks it to open five holes and
+                // multiplies the ways the attempt can fail.
+                let Ok(handle) = socket.try_clone() else {
+                    last_failure = Some("could not duplicate the local socket".into());
+                    break;
+                };
+                match nearlink_engine::Link::connect(handle, candidate, &identity.inner, budget) {
+                    Ok(link) => {
+                        if let Some(expected) = expected_identity {
+                            if link.peer_identity() != expected {
+                                // The handshake succeeded, but with someone other than the peer
+                                // the service named. Refuse — connecting anyway would hand the
+                                // session to whoever won the race.
+                                *worker_error.lock().unwrap() = Some(format!(
+                                    "someone answered at {candidate} but does not hold the \
+                                     identity the signalling service named"
+                                ));
+                                Self::transition_if_still_punching(
+                                    &worker_state,
+                                    &worker_observer,
+                                    LinkState::Disconnected,
+                                );
+                                return;
+                            }
+                        }
+                        if Self::claim_direct(&worker_state, &worker_observer) {
+                            *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                        }
+                        return;
+                    }
+                    Err(e) => last_failure = Some(format!("{candidate}: {e}")),
+                }
+            }
+            *worker_error.lock().unwrap() = Some(match last_failure {
+                Some(msg) => format!("no candidate produced a link (last: {msg})"),
+                None => "there was no candidate address to try".to_string(),
+            });
+            Self::transition_if_still_punching(
+                &worker_state,
+                &worker_observer,
+                LinkState::Disconnected,
+            );
+        });
+
+        Ok(Self { peer, state, link: link_slot, observer, last_error })
+    }
+
+    /// Waits for a peer to reach this device **by ID**, publishing its addresses through a
+    /// signalling server.
+    ///
+    /// The responding half of [`Connection::connect_by_id`], and the half that a remote-desktop
+    /// product cannot do without: the machine being controlled is the one sitting still. It
+    /// publishes where it can be reached and then waits.
+    ///
+    /// Unlike the initiating side, this end has **no expected identity to check** — by definition
+    /// it does not know who will call. The handshake still guarantees that whoever arrives holds
+    /// the private key for the identity it presents; deciding whether to *trust* that identity is
+    /// the caller's job, and [`Connection::peer_identity`] is what it decides with. That is what
+    /// "the first connection establishes trust in this key" means in practice.
+    ///
+    /// Returns immediately; registration, keep-alive and waiting all run in the background.
+    pub fn listen_by_id(
+        peer_id: impl Into<String>,
+        signaling_server: SocketAddr,
+        identity: &Identity,
+        local_port: u16,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let peer = PeerId::new(peer_id);
+        Self::publish(peer.as_str(), signaling_server, identity, local_port)?;
+        Self::start_listening(peer, identity.clone(), local_port, options)
+    }
+
+    /// Publishes this device's addresses and keeps the registration alive.
+    ///
+    /// The keep-alive thread is the reason this is a separate step: a registration that is never
+    /// refreshed expires, and a peer that is not registered is a peer nobody can find — a failure
+    /// that would look to the user like "it just stopped working after a couple of minutes".
+    fn publish(
+        peer_id: &str,
+        signaling_server: SocketAddr,
+        identity: &Identity,
+        local_port: u16,
+    ) -> Result<(), Error> {
+        let registration = nearlink_signaling::Registration {
+            peer_id: peer_id.to_string(),
+            identity: identity.public_key().to_vec(),
+            candidates: nearlink_engine::with_port(
+                &nearlink_engine::outbound_candidates(),
+                local_port,
+            ),
+        };
+        let mut client = nearlink_signaling::Client::connect(signaling_server)
+            .map_err(|e| Error::Signaling(e.to_string()))?;
+        client
+            .register(&registration)
+            .map_err(|e| Error::Signaling(e.to_string()))?;
+
+        let peer_owned = peer_id.to_string();
+        std::thread::spawn(move || loop {
+            // Half the server's expiry window: one lost beat must not make this device disappear,
+            // and a tighter loop would be pure traffic for no gain.
+            std::thread::sleep(Duration::from_secs(40));
+            match nearlink_signaling::Client::connect(signaling_server) {
+                Ok(mut c) => {
+                    if c.heartbeat(&peer_owned).is_err() {
+                        break; // server gone; nothing useful to do from here
+                    }
+                }
+                Err(_) => break,
+            }
+        });
+        Ok(())
+    }
+
+    /// Binds both address families and waits for an inbound handshake.
+    fn start_listening(
+        peer: PeerId,
+        identity: Identity,
+        local_port: u16,
+        options: ConnectOptions,
+    ) -> Result<Self, Error> {
+        let state = Arc::new(AtomicU8::new(LinkState::Punching.to_u8()));
+        let link_slot: Arc<Mutex<Option<Arc<Mutex<nearlink_engine::Link>>>>> =
+            Arc::new(Mutex::new(None));
+        let observer: StateObserver = Arc::new(Mutex::new(None));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let v6 = UdpSocket::bind(SocketAddr::new(
             std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
@@ -334,7 +616,6 @@ impl Connection {
             local_port,
         ))
         .ok();
-
         let sockets: Vec<UdpSocket> = [v6, v4].into_iter().flatten().collect();
         if sockets.is_empty() {
             return Err(Error::LocalSocket(std::io::Error::new(
@@ -344,31 +625,55 @@ impl Connection {
         }
 
         for socket in sockets {
-            let identity = nearlink_engine::Identity::generate();
+            let identity = identity.clone();
             let worker_state = state.clone();
             let worker_link = link_slot.clone();
             let worker_observer = observer.clone();
+            let worker_error = last_error.clone();
             let budget = options.direct_timeout;
-
             std::thread::spawn(move || {
-                let Ok(link) = nearlink_engine::Link::accept(socket, &identity, budget) else {
-                    // One family failing is expected (nothing reached it); only report
-                    // "disconnected" if no other thread wins the race first, which the
-                    // compare-and-swap below enforces.
-                    Self::transition_if_still_punching(
-                        &worker_state,
-                        &worker_observer,
-                        LinkState::Disconnected,
-                    );
-                    return;
-                };
-                if Self::claim_direct(&worker_state, &worker_observer) {
-                    *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                match nearlink_engine::Link::accept(socket, &identity.inner, budget) {
+                    Ok(link) => {
+                        if Self::claim_direct(&worker_state, &worker_observer) {
+                            *worker_link.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                        }
+                    }
+                    Err(e) => {
+                        // One family failing is expected — nothing reached that socket. The last
+                        // thread to give up records why, and the compare-and-swap below keeps a
+                        // losing family from reporting failure over a winning one.
+                        *worker_error.lock().unwrap() =
+                            Some(format!("no peer reached us within the budget ({e})"));
+                        Self::transition_if_still_punching(
+                            &worker_state,
+                            &worker_observer,
+                            LinkState::Disconnected,
+                        );
+                    }
                 }
             });
         }
 
-        Ok(Self { peer, state, link: link_slot, observer })
+        Ok(Self { peer, state, link: link_slot, observer, last_error })
+    }
+
+    /// Why the last connection attempt failed.
+    ///
+    /// `None` while an attempt is in progress or after one succeeded. Check it when
+    /// [`Connection::state`] reports [`LinkState::Disconnected`] — otherwise the user is told
+    /// only that it did not work, which is the least useful thing that can be said.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    /// The peer's long-term identity, once a handshake has completed.
+    ///
+    /// `None` before that. This — not the address — is what identifies the peer: a caller that
+    /// stores it on first connection and compares on later ones gets the property the product
+    /// promises (the same peer, or a refusal). Addresses change; identities do not.
+    pub fn peer_identity(&self) -> Option<[u8; 32]> {
+        let guard = self.link.lock().unwrap();
+        guard.as_ref().map(|link| link.lock().unwrap().peer_identity())
     }
 
     /// Registers an edge-triggered state observer. Replaces any previous observer.
@@ -493,20 +798,6 @@ impl Connection {
             .is_err()
         {
             return;
-        }
-        if let Some(cb) = observer.lock().unwrap().as_ref() {
-            cb(next);
-        }
-    }
-
-    fn transition(
-        state: &Arc<AtomicU8>,
-        observer: &StateObserver,
-        next: LinkState,
-    ) {
-        let previous = state.swap(next.to_u8(), Ordering::Relaxed);
-        if previous == next.to_u8() {
-            return; // edge-triggered: no transition, no notification
         }
         if let Some(cb) = observer.lock().unwrap().as_ref() {
             cb(next);

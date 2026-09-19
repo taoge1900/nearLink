@@ -24,3 +24,4 @@ nearlink-protocol = { path = "../nearlink-protocol" }
 aes-gcm = "0.10"
 curve25519-dalek = "4"
 rand = "0.8"
+ring = "0.17"
