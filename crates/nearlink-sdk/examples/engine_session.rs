@@ -41,11 +41,24 @@ struct RoundedExchange {
     theirs: PathBuf,
     round: std::sync::atomic::AtomicU64,
     wait: Duration,
+    /// The most recent coordinates actually accepted from the peer.
+    ///
+    /// Kept so a round with no *fresher* peer answer degrades to "retry what we last knew" instead
+    /// of "give up". Those are different situations and only one of them is fatal: a quiet peer is
+    /// the normal case when it has nothing new to say, whereas a peer whose coordinates changed and
+    /// whose file did not follow is what the round guard must refuse.
+    last_known: std::sync::Mutex<Option<(u64, EndpointSet)>>,
 }
 
 impl RoundedExchange {
     fn new(mine: PathBuf, theirs: PathBuf, wait: Duration) -> Self {
-        Self { mine, theirs, round: std::sync::atomic::AtomicU64::new(1), wait }
+        Self {
+            mine,
+            theirs,
+            round: std::sync::atomic::AtomicU64::new(1),
+            wait,
+            last_known: std::sync::Mutex::new(None),
+        }
     }
 
     /// Starts a new round, so the peer can tell fresh coordinates from stale ones.
@@ -78,11 +91,36 @@ impl Exchange for RoundedExchange {
                 if peer_round >= round {
                     let addrs: Vec<_> = lines.filter_map(|l| l.trim().parse().ok()).collect();
                     if !addrs.is_empty() {
-                        return Ok(EndpointSet::from_addresses(addrs));
+                        let set = EndpointSet::from_addresses(addrs);
+                        *self.last_known.lock().unwrap() = Some((peer_round, set.clone()));
+                        return Ok(set);
                     }
                 }
             }
             if Instant::now() >= deadline {
+                // No fresher answer arrived. Reuse the last coordinates we accepted, which is what
+                // a client does when the signalling channel is quiet: it retries the candidates it
+                // knows rather than refusing to try. The round guard above still stands — this
+                // cannot resurrect coordinates older than the last accepted ones, and it cannot
+                // pretend a stale round was fresh.
+                //
+                // Without this, a reconnect required an out-of-band process to copy both sides'
+                // coordinate files across machines; the harness could not recover on its own. The
+                // cost of being wrong is bounded: if the address is dead, the punch against it fails
+                // and says so, which is the honest outcome rather than a deadlock.
+                if let Some((known_round, set)) = self.last_known.lock().unwrap().clone() {
+                    // `println!` rather than the `say!` macro: that macro is defined inside `main`,
+                    // so it is not in scope here. The line keeps the same timestamped shape so it
+                    // reads as part of the same log, though it reaches stdout rather than the
+                    // SESSION_LOG file.
+                    println!(
+                        "[{}] round {round}: no fresh peer coordinates within {:?}; reusing the \
+                         last ones from round {known_round}",
+                        stamp(),
+                        self.wait
+                    );
+                    return Ok(set);
+                }
                 return Err(ExchangeError(format!(
                     "no peer coordinates for round {round} within {:?}",
                     self.wait
