@@ -729,24 +729,36 @@ impl Connection {
         probe_interval: Duration,
         probe_timeout: Duration,
     ) -> bool {
-        let before = match link.lock() {
-            Ok(l) => l.metrics().received,
-            // A poisoned lock means another thread panicked holding it. The link is not usable, and
-            // pretending otherwise would keep a dead session in the slot.
-            Err(_) => return true,
-        };
-        std::thread::sleep(probe_interval);
-        let after = match link.lock() {
-            Ok(l) => l.metrics().received,
-            Err(_) => return true,
-        };
-        if after != before {
-            return false;
+        // Two strikes, not one. A single failed probe is weak evidence: the peer may be busy, or
+        // between reads, or its reply may simply have been lost -- and the cost of being wrong is
+        // tearing down a healthy session and punching a new one. Measured as a flake before this:
+        // an end whose peer had not started reading yet was declared dead on the first timeout, and
+        // the link it discarded was the one the application was in the middle of using.
+        for _ in 0..2 {
+            let before = match link.lock() {
+                Ok(l) => l.metrics().received,
+                // A poisoned lock means another thread panicked holding it. The link is not usable,
+                // and pretending otherwise would keep a dead session in the slot.
+                Err(_) => return true,
+            };
+            std::thread::sleep(probe_interval);
+            let after = match link.lock() {
+                Ok(l) => l.metrics().received,
+                Err(_) => return true,
+            };
+            if after != before {
+                return false;
+            }
+            match link.lock() {
+                Ok(l) => {
+                    if l.measure_rtt(probe_timeout).is_ok() {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
         }
-        match link.lock() {
-            Ok(l) => l.measure_rtt(probe_timeout).is_err(),
-            Err(_) => true,
-        }
+        true
     }
 
     /// Keeps a connection connected: establishes it when there is no link, replaces it when it dies.
@@ -1281,18 +1293,21 @@ impl Connection {
                         }
                     }
                     Err(e) => {
-                        // One family failing is expected — nothing reached that socket. The last
-                        // thread to give up records why, and the compare-and-swap below keeps a
-                        // losing family from reporting failure over a winning one.
+                        // A round that saw nobody is the normal state of a machine waiting to be
+                        // called, so it is recorded and nothing else: in particular the state stays
+                        // `Punching`, meaning "armed and trying".
+                        //
+                        // This is not cosmetic. Reporting `Disconnected` here cost a real connection:
+                        // `claim_direct` only installs a link from the `Punching` state (the
+                        // compare-and-swap that keeps two racing address families from both
+                        // claiming one link), so a listener that had marked itself disconnected went
+                        // on to complete a handshake and then throw the result away -- the caller
+                        // showed `Direct` while the callee sat there having never recorded a link.
                         *worker_error.lock().unwrap() =
-                            Some(format!("no peer reached us within the budget ({e})"));
-                        Self::transition_if_still_punching(
-                            &worker_state,
-                            &worker_observer,
-                            LinkState::Disconnected,
-                        );
-                        // Re-arm rather than give up: an idle listener that stopped after one
-                        // timeout would be unreachable for the rest of its life.
+                            Some(format!("no peer reached us in this round ({e})"));
+
+                        // Re-arm rather than give up: a listener that stopped after one timeout would
+                        // be unreachable for the rest of its life.
                         if worker_stopped.load(Ordering::SeqCst) {
                             return;
                         }
