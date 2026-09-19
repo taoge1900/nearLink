@@ -25,6 +25,12 @@
 
 #![deny(missing_docs)]
 
+pub mod auth;
+pub mod diagnosis;
+pub mod http;
+pub mod manifest;
+pub mod mcp;
+
 /// The loopback address every NearLink listener binds.
 ///
 /// A named constant rather than a literal so that "we only ever listen on loopback" is testable

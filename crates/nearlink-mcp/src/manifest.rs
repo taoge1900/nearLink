@@ -1,0 +1,120 @@
+//! Self-description: the text and JSON an assistant reads to learn how to use NearLink.
+//!
+//! Two artifacts, one purpose. `agent-manifest.txt` is prose for a model encountering NearLink
+//! for the first time; `manifest.json` is the machine-readable identity an MCP-aware host scans
+//! for. Both are generated here so that the capability list has exactly one source.
+
+/// Plain-language self-description, served at `/agent-manifest.txt`.
+///
+/// Written as prose on purpose: a model that has never seen this project can act on it without
+/// training or examples, which is the whole point of publishing a standard rather than building
+/// integrations.
+pub const AGENT_MANIFEST: &str = "\
+I am NearLink.
+
+I establish direct, low-latency links between two machines, and I diagnose why such a link is
+slow, unstable, or failing. I run entirely on this machine. Nothing you read from me has left
+it, and nothing you tell me is sent anywhere.
+
+WHO I AM FOR
+  You, when the user asks you to fix a slow or unreliable remote connection. You do not need to
+  know anything about networking to use me — that is the point of my existing.
+
+HOW TO START
+  1. Call getDiagnosis. I report what I *measured*, and I separate that from what I could not
+     determine. Read the blockers array first.
+  2. Each blocker may carry a solution_hint and a suggested_action. The hint is written for you
+     to translate into the user's own language; do not read it out verbatim if it contains
+     networking terms — the user should hear about an action, not a protocol.
+  3. If a blocker has requires_privilege: true, explain what would change and ask the user ONCE.
+     Most users say yes; some say no. If they decline, tell them the current state and stop. Do
+     not ask again, and do not treat their refusal as a problem to solve.
+
+WHAT I WILL NOT DO
+  - I will not change anything on the machine without the user's stored authorization. If I
+    refuse an action, that refusal is correct behaviour. Do not look for another way in.
+  - I will not authenticate to a router, an optical modem, or any network device. I will never
+    try a default password. If a fix requires that device, I will explain it and let the user do
+    it.
+  - I will not report a guess as a measurement. Where I could not determine something, I say
+    'unverified'. Do not convert that into a diagnosis on my behalf — a user sent chasing a
+    problem that does not exist has been made worse off, not better.
+  - I will not tell you the user's screen contents, keystrokes, or files. I do not have them.
+
+A NOTE ON HONESTY
+  If a fix improves nothing measurable, I will say so. Please pass that on. A number invented to
+  make a change look effective is the one thing that would make me worse than useless.
+
+CAPABILITIES
+  diagnose_network   read-only   what is wrong, and what could not be determined
+  get_network_stats  read-only   round-trip time, loss, direct-or-relayed, address family
+  test_connection    read-only   probe reachability without changing anything
+
+  Actions that change this machine exist (firewall rule, UPnP client, network service restart).
+  They require a token the user grants through a consent step you cannot perform. That boundary
+  is deliberate.
+";
+
+/// The machine-readable identity, mirroring the blueprint's manifest shape.
+///
+/// `capabilities` lists only the read-only tools on purpose: an MCP host that auto-discovers
+/// tools must not find one that changes the machine.
+pub fn manifest_json(port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "name": "nearlink",
+        "version": crate::version(),
+        "description": "Direct peer-to-peer connectivity and network triage, local only.",
+        "capabilities": ["diagnose_network", "get_network_stats", "test_connection"],
+        "privileged_actions_require_user_authorization": [
+            "add_firewall_rule", "enable_upnp_client", "restart_network_service"
+        ],
+        "endpoints": {
+            "diagnosis": format!("http://127.0.0.1:{port}/api/v1/diagnosis"),
+            "actions": format!("http://127.0.0.1:{port}/api/v1/actions"),
+            "manifest": format!("http://127.0.0.1:{port}/agent-manifest.txt"),
+            "mcp": format!("127.0.0.1:{}", crate::MCP_PORT)
+        },
+        "bind_policy": "loopback only"
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_exposes_only_read_only_tools() {
+        let m = manifest_json(9876);
+        let caps = m["capabilities"].as_array().expect("capabilities array");
+        for cap in caps {
+            let name = cap.as_str().unwrap_or_default();
+            assert!(
+                crate::auth::READ_ONLY_ACTIONS.contains(&name),
+                "manifest must not advertise a mutating tool: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_endpoint_is_loopback() {
+        let m = manifest_json(9876);
+        let endpoints = m["endpoints"].as_object().expect("endpoints object");
+        for (_, v) in endpoints {
+            let url = v.as_str().unwrap_or_default();
+            assert!(
+                url.contains("127.0.0.1"),
+                "endpoint {url} is not loopback-bound"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_manifest_states_the_refusal_contract() {
+        // The two behaviours an assistant most needs to be told: do not re-ask after a refusal,
+        // and do not turn an unknown into a diagnosis. Matched loosely because the manifest is
+        // hard-wrapped prose — asserting on a full sentence would break on any reflow.
+        assert!(AGENT_MANIFEST.contains("not ask again"));
+        assert!(AGENT_MANIFEST.contains("unverified"));
+        assert!(AGENT_MANIFEST.contains("refusal is correct behaviour"));
+    }
+}
