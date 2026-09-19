@@ -779,12 +779,11 @@ impl Connection {
                     target.local_port,
                 )
                 .and_then(|(candidates, _fresh)| {
-                    let socket = Self::bind_socket(&candidates[0], target.local_port)?;
                     Self::establish(
                         &registry,
-                        socket,
-                        &candidates,
                         &identity,
+                        &candidates,
+                        target.local_port,
                         options.direct_timeout,
                         // The identity is the one learned when the connection was first set up.
                         // Re-reading it from this lookup would let a compromised service rotate in a
@@ -832,21 +831,6 @@ impl Connection {
         self.stopped.store(true, Ordering::SeqCst);
         *self.link.lock().unwrap() = None;
     }
-    /// Binds a UDP socket that can reach `first`.
-    ///
-    /// Shared by the first attempt and by every reconnect, so the two cannot disagree about family
-    /// or port.
-    fn bind_socket(first: &SocketAddr, local_port: u16) -> Result<UdpSocket, Error> {
-        UdpSocket::bind(SocketAddr::new(
-            if first.is_ipv6() {
-                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
-                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-            },
-            local_port,
-        ))
-        .map_err(Error::LocalSocket)
-    }
 
     /// Opens a path to one of `candidates`, handshakes over it, and checks who answered.
     ///
@@ -862,7 +846,90 @@ impl Connection {
     /// Errors are strings because every failure here is destined for `Connection::last_error`, where
     /// the user-facing question is "why did it not connect" and a typed error would be flattened
     /// into text at that boundary anyway.
+    /// Opens a path to any of `candidates` and authenticates whoever answers.
+    ///
+    /// **The families are raced, not just the candidates inside one family.** A socket belongs to one
+    /// address family, so binding a single socket fixes the attempt to that family before anything
+    /// is tried -- and which family works is the one thing that cannot be known in advance. This was
+    /// a real failure, not a hypothetical: a peer published `192.168.3.10:port` (LAN, unreachable)
+    /// ahead of its public IPv6 address, the socket was therefore bound to IPv4, and the attempt
+    /// timed out while the peer sat waiting on a socket that was open the whole time. The IPv6
+    /// candidate was never tried, because no send could reach it from an IPv4 socket.
+    ///
+    /// Errors are strings because every failure here is destined for `Connection::last_error`, where
+    /// the only question is "why did it not connect".
     fn establish(
+        registry: &std::sync::Arc<nearlink_engine::PluginRegistry>,
+        identity: &Identity,
+        candidates: &[SocketAddr],
+        local_port: u16,
+        budget: Duration,
+        expected_identity: Option<[u8; 32]>,
+    ) -> Result<nearlink_engine::Link, String> {
+        // Group by family, preserving order within each.
+        let mut families: Vec<(std::net::IpAddr, Vec<SocketAddr>)> = Vec::new();
+        for c in candidates {
+            let family = if c.is_ipv6() {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            };
+            match families.iter_mut().find(|(f, _)| *f == family) {
+                Some((_, list)) => list.push(*c),
+                None => families.push((family, vec![*c])),
+            }
+        }
+        if families.is_empty() {
+            return Err("no candidate addresses were supplied".into());
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (family, addrs) in families {
+            let tx = tx.clone();
+            let identity = identity.clone();
+            let registry = registry.clone();
+            std::thread::spawn(move || {
+                let attempt = (|| -> Result<nearlink_engine::Link, String> {
+                    let socket = UdpSocket::bind(SocketAddr::new(family, local_port))
+                        .map_err(|e| format!("could not bind {family}: {e}"))?;
+                    Self::establish_on(
+                        &registry,
+                        socket,
+                        &addrs,
+                        &identity,
+                        budget,
+                        expected_identity,
+                    )
+                })();
+                let _ = tx.send(attempt);
+            });
+        }
+        // Dropped so the channel ends when every family thread has reported, which is what lets the
+        // loop below distinguish "all failed" from "still trying".
+        drop(tx);
+
+        // The first family to succeed wins and the rest are abandoned: their sockets die with their
+        // threads, which is the correct outcome -- a second path to the same peer would be a second
+        // session, and the peer has already authenticated one.
+        let mut first_error: Option<String> = None;
+        for attempt in rx {
+            match attempt {
+                Ok(link) => return Ok(link),
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| {
+            "no address family produced a usable attempt (see the plugin registry's health report)"
+                .into()
+        }))
+    }
+
+    /// One family's attempt: race the punchers on this socket, then handshake over the winner.
+    fn establish_on(
         registry: &std::sync::Arc<nearlink_engine::PluginRegistry>,
         socket: UdpSocket,
         candidates: &[SocketAddr],
@@ -920,8 +987,6 @@ impl Connection {
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
 
-        let socket = Self::bind_socket(&candidates[0], local_port)?;
-
         let worker_state = state.clone();
         let worker_link = link_slot.clone();
         let worker_observer = observer.clone();
@@ -933,9 +998,9 @@ impl Connection {
         std::thread::spawn(move || {
             match Self::establish(
                 &registry,
-                socket,
-                &candidates,
                 &identity,
+                &candidates,
+                local_port,
                 budget,
                 expected_identity,
             ) {
