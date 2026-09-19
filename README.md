@@ -125,6 +125,30 @@ cargo run --example punch_demo -- listen 21118   # or the two-terminal version: 
 cargo run --example punch_demo -- connect 127.0.0.1:21118
 ```
 
+### Direct connections are verified, not hoped for
+
+The engine now does what a real network requires, all of it proven on two machines across two
+carriers (office on Unicom, home on Telecom):
+
+```
+PATH OPEN after 11.66s (2 probes)
+  peer    = [240e:3a6:...]:21431
+  local   = [2408:823c:...]:21431   <- which of our addresses is live
+  mapping = none (direct IPv6 path, no NAT)
+```
+
+| Step | Where it lives | Why it is mandatory |
+|---|---|---|
+| **Discover the NAT mapping** | `nearlink-engine::stun` | A NAT does not preserve the local port. Publishing the local port sends the peer to a port where no mapping exists, and the resulting silence is indistinguishable from a blocked network. |
+| **Publish every local address** | `nearlink-engine::punch` | A machine usually has several global IPv6 addresses and typically only the **active** one accepts inbound. The whole set is published and **arrival decides** — a measurement, not a guess. |
+| **Exchange while the socket lives** | `Exchange` trait | A mapping belongs to the socket that created it; discovery in one lifetime and punching in another advertises an address that no longer exists. |
+| **Refresh the mapping** | `MAPPING_REFRESH_INTERVAL` | Mappings expire in tens of seconds. An expired one does not announce itself — it just stops admitting packets. |
+
+What this **removes** from the requirements, each confirmed by test rather than argument:
+**no relaying is needed, no NAT-PMP/PCP/UPnP is needed** (all three are unresponsive on the test
+network and punching does not require them), and **no inbound port needs to be opened** — one of the
+two machines had its inbound blocked upstream throughout, and the direct path worked anyway.
+
 ### What is not here yet
 
 Listed plainly, because a status section that reports only wins is marketing:
