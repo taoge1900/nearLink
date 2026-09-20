@@ -61,9 +61,9 @@
 
 use std::fmt;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A peer identity: the 9-digit decimal ID the signalling service assigns.
 ///
@@ -222,21 +222,19 @@ pub struct ReconnectPolicy {
     pub backoff: Duration,
     /// How often to look at whether the link is still receiving.
     pub check_interval: Duration,
-    /// How long to wait for an answer when nudging a suspected link.
+    /// How long a link may receive nothing before it is *suspected* lost.
     ///
-    /// The nudge is not the liveness test -- `dead_after` is -- it is a way to tell "this peer has
-    /// nothing to say" from "this peer is gone". A session that is idle because neither side has
-    /// traffic is healthy, and treating its silence as death would reconnect it every few seconds.
-    pub nudge_timeout: Duration,
-    /// How long a link may receive nothing before it counts as lost.
-    ///
-    /// Judged from traffic that actually arrived. An earlier version probed the peer instead, and it
-    /// was wrong in both directions: the probe answered the peer's probes while it measured, so two
-    /// stalled ends kept each other looking alive -- observed as a caller holding `Direct` for
-    /// thirteen minutes against a peer whose application had stopped; and the probe held the socket
-    /// and the lock for its whole timeout, which starves the application sharing the link and can
-    /// itself cause the stall the check exists to notice.
+    /// Suspicion only -- silence is weak evidence on a real path. One-way loss was measured at 20-40%
+    /// between the two test machines, so a run of lost keep-alives is ordinary, and treating a few
+    /// seconds of quiet as death made links flap: observed as a connection that kept reconnecting on a
+    /// path that was working, each cycle costing a fresh punch. Any silence this long is confirmed by a
+    /// short round trip before anything is torn down.
     pub dead_after: Duration,
+    /// How long to wait for the answer that confirms a suspected link.
+    ///
+    /// Short: the probe holds the link's lock, which the application also needs, and a long wait costs
+    /// the application its cadence. Long enough for a real round trip on a slow path.
+    pub confirm_timeout: Duration,
 }
 
 impl Default for ReconnectPolicy {
@@ -245,8 +243,8 @@ impl Default for ReconnectPolicy {
             attempts: 0,
             backoff: Duration::from_secs(2),
             check_interval: Duration::from_secs(1),
-            nudge_timeout: Duration::from_secs(2),
-            dead_after: Duration::from_secs(10),
+            dead_after: Duration::from_secs(5),
+            confirm_timeout: Duration::from_secs(1),
         }
     }
 }
@@ -265,10 +263,10 @@ impl ReconnectPolicy {
             attempts: 5,
             backoff: Duration::from_millis(200),
             check_interval: Duration::from_millis(200),
-            nudge_timeout: Duration::from_millis(400),
             // Short for a test: a drop has to be noticed in about a second rather than in the tens of
             // seconds a production interval would take.
-            dead_after: Duration::from_millis(800),
+            dead_after: Duration::from_millis(400),
+            confirm_timeout: Duration::from_millis(400),
         }
     }
 }
@@ -285,6 +283,16 @@ struct SignalingTarget {
     /// The identity the signalling service named at connect time, pinned for every retry.
     expected: [u8; 32],
 }
+
+/// How long the SDK may hold the link while servicing it.
+///
+/// Short, and deliberately not the reconnect policy's check interval: servicing takes the link's lock,
+/// which the application also needs for its own `recv`, so a long slice *starves the application*.
+/// Observed on a real pair: a one-second slice cut the application's heartbeat cadence from two per
+/// second to about one every two seconds -- sparse enough that genuine ten-second silences appeared,
+/// which the liveness rule then read as a dead link. The servicing interval and the application's
+/// duty cycle have to coexist.
+const SERVICE_SLICE: Duration = Duration::from_millis(100);
 
 /// Where the link currently is.
 ///
@@ -426,6 +434,15 @@ pub struct Connection {
     /// Without it a supervisor is a thread that outlives its connection: harmless in a process that
     /// exits, a leak in one that connects to many peers over time.
     stopped: Arc<AtomicBool>,
+    /// When the application last read from the link, in milliseconds since the process started.
+    ///
+    /// Used to decide whether the supervisor needs to service the link at all. Servicing takes the
+    /// link's lock, which the application needs for its own `recv`, so an application that *is*
+    /// reading must not have the supervisor competing with it. Measured on a real pair: with the
+    /// supervisor servicing regardless, the application's heartbeat cadence fell from two per second
+    /// to about one per minute and the connection looked dead from the far end while its own state
+    /// said `Direct`.
+    last_app_read_ms: Arc<AtomicU64>,
     /// Whether the connection's first attempt has finished, one way or the other.
     ///
     /// The supervisor must not establish while the first attempt is still running: two attempts to
@@ -593,6 +610,7 @@ impl Connection {
             last_error,
             stopped: Arc::new(AtomicBool::new(false)),
             initial_done: Arc::new(AtomicBool::new(true)),
+            last_app_read_ms: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -742,22 +760,56 @@ impl Connection {
     /// before anything is torn down: a caller that is briefly between reads also freezes the counter,
     /// and reconnecting a healthy link is worse than waiting one more interval.
     fn link_is_dead(link: &Arc<Mutex<nearlink_engine::Link>>, policy: &ReconnectPolicy) -> bool {
+        // Traffic arriving settles it, and costs nothing.
         if !Self::idle_past(link, policy.dead_after) {
             return false;
         }
-        // Silence is suspicion, not proof: an idle session has nothing to say and is entitled to say
-        // nothing. One nudge settles it -- a peer that is there answers, and a peer that is gone
-        // cannot. This is the only place a probe is used, and it is not what liveness is measured
-        // from: what arrives (or does not) is.
-        match link.lock() {
-            Ok(l) => {
-                let _ = l.measure_rtt(policy.nudge_timeout);
+
+        // Silence is suspicion, not proof. On a lossy path a run of lost keep-alives is ordinary, and
+        // a link torn down on that basis reconnects a working connection -- measured: 20-40% one-way
+        // loss between the two test machines, and links that flapped until this confirmation was
+        // restored. Two failed round trips, each with a short timeout, is the bar.
+        //
+        // This does answer the peer's probes while it waits (the engine does that mid-measurement), so
+        // two ends whose *transports* are alive keep each other alive. That is correct: a live
+        // transport is what this decides, and a peer whose application has stopped is a different
+        // question, which `idle_for` answers for callers that need it.
+        for _ in 0..2 {
+            match link.lock() {
+                Ok(l) => {
+                    if l.measure_rtt(policy.confirm_timeout).is_ok() {
+                        return false;
+                    }
+                }
+                // A poisoned lock means another thread panicked holding it; the link is not usable,
+                // and pretending otherwise would keep a dead session in the slot.
+                Err(_) => return true,
             }
-            // A poisoned lock means another thread panicked holding it; the link is not usable, and
-            // pretending otherwise would keep a dead session in the slot.
-            Err(_) => return true,
         }
-        Self::idle_past(link, policy.dead_after)
+        true
+    }
+
+    /// Milliseconds since the process started.
+    fn now_ms() -> u64 {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// Services the link only if the application is not doing it.
+    ///
+    /// An application that reads keeps the arrival timestamps fresh and answers keep-alives, so there
+    /// is nothing for the supervisor to do -- and doing it anyway costs the application its share of
+    /// the link. An application that does not read (a one-way push, in the extreme) would otherwise
+    /// leave the link unserviced, with no record of arrivals at all.
+    fn service_if_idle(link: &Arc<Mutex<nearlink_engine::Link>>, last_app_read_ms: &Arc<AtomicU64>) {
+        let read_recently =
+            Self::now_ms().saturating_sub(last_app_read_ms.load(Ordering::Relaxed))
+                < 2 * SERVICE_SLICE.as_millis() as u64;
+        if read_recently {
+            std::thread::sleep(SERVICE_SLICE);
+            return;
+        }
+        let _ = link.lock().unwrap().pump(SERVICE_SLICE);
     }
 
     /// Whether nothing has arrived for longer than `dead_after`.
@@ -789,6 +841,7 @@ impl Connection {
         let last_error = connection.last_error.clone();
         let stopped = connection.stopped.clone();
         let initial_done = connection.initial_done.clone();
+        let last_app_read_ms = connection.last_app_read_ms.clone();
         let policy = options.reconnect;
 
         std::thread::spawn(move || {
@@ -866,10 +919,7 @@ impl Connection {
                     *link_slot.lock().unwrap() = None;
                     drop(link);
                 } else {
-                    // Serviced rather than merely waited on: a link nobody reads records no arrivals,
-                    // so "has anything arrived lately" would have no answer on a write-only
-                    // connection and a lost path would never be noticed.
-                    let _ = link.lock().unwrap().pump(policy.check_interval);
+                    Self::service_if_idle(&link, &last_app_read_ms);
                 }
             }
         });
@@ -1069,6 +1119,7 @@ impl Connection {
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
         let initial_done = Arc::new(AtomicBool::new(false));
+        let last_app_read_ms = Arc::new(AtomicU64::new(0));
 
         let worker_state = state.clone();
         let worker_link = link_slot.clone();
@@ -1107,7 +1158,16 @@ impl Connection {
             worker_done.store(true, Ordering::SeqCst);
         });
 
-        Ok(Self { peer, state, link: link_slot, observer, last_error, stopped, initial_done })
+        Ok(Self {
+            peer,
+            state,
+            link: link_slot,
+            observer,
+            last_error,
+            stopped,
+            initial_done,
+            last_app_read_ms,
+        })
     }
 
     /// Waits for a peer to reach this device **by ID**, publishing its addresses through a
@@ -1192,6 +1252,7 @@ impl Connection {
         let observer: StateObserver = Arc::new(Mutex::new(None));
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        let last_app_read_ms = Arc::new(AtomicU64::new(0));
 
         // Probe which families are usable, then release the ports so each round can bind its own.
         // Two rounds cannot hold the same port, and holding a probe socket open would make every
@@ -1231,6 +1292,7 @@ impl Connection {
             let worker_observer = observer.clone();
             let worker_error = last_error.clone();
             let worker_stopped = stopped.clone();
+            let last_app_read_ms = last_app_read_ms.clone();
             let budget = options.direct_timeout;
             let policy = options.reconnect;
             let peer_id = peer.as_str().to_owned();
@@ -1316,10 +1378,7 @@ impl Connection {
                             // Serviced rather than slept on, and sliced so that a stop request
                             // releases the socket promptly: the same port is normally bound again
                             // immediately by the same program restarting.
-                            let _ = shared
-                                .lock()
-                                .unwrap()
-                                .pump(policy.check_interval.min(Duration::from_millis(100)));
+                            Self::service_if_idle(&shared, &last_app_read_ms);
                         }
 
                         if worker_stopped.load(Ordering::SeqCst) {
@@ -1370,6 +1429,7 @@ impl Connection {
             stopped,
             // The listener has no first attempt to wait for: it accepts whenever someone arrives.
             initial_done: Arc::new(AtomicBool::new(true)),
+            last_app_read_ms,
         })
     }
 
@@ -1453,6 +1513,8 @@ impl Connection {
     /// stops receiving also stops answering, and the other side's round-trip measurement will
     /// time out — so a long-lived connection needs someone reading it.
     pub fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, Error> {
+        // Noted before the read, so the supervisor yields to an application that is actively reading.
+        self.last_app_read_ms.store(Self::now_ms(), Ordering::Relaxed);
         let guard = self.link.lock().unwrap();
         let Some(link) = guard.as_ref() else {
             return Err(Error::NotConnected);
