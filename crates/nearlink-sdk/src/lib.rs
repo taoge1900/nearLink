@@ -711,6 +711,23 @@ impl Connection {
         }
     }
 
+    /// Whether to trace each listening round.
+    ///
+    /// Off unless `NEARLINK_LISTEN_TRACE` is set. It exists because a listener that stops working has
+    /// no symptom except silence: no state change, no error, no log line -- and the two candidate
+    /// explanations (a round that fails to bind, and a thread that has stopped looping) are
+    /// indistinguishable from outside. One line per round settles it in a single run.
+    fn listen_trace_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NEARLINK_LISTEN_TRACE").is_ok())
+    }
+
+    fn listen_trace(round: u64, what: &str) {
+        if Self::listen_trace_enabled() {
+            eprintln!("[nearlink listen] round {round}: {what}");
+        }
+    }
+
     /// Chooses a local port to use for a whole connection.
     ///
     /// `local_port: 0` means "let the OS choose", which is right for a socket and wrong for an
@@ -1029,8 +1046,20 @@ impl Connection {
         // with several global addresses the OS would otherwise choose, and the address it chooses is
         // not necessarily the one the peer was told to reach.
         if let Some(addr) = local_addr {
-            let socket = UdpSocket::bind(SocketAddr::new(addr, local_port))
-                .map_err(|e| format!("could not bind {addr}: {e}"))?;
+            // Falls back to the whole family if the pinned address is gone, for the same reason the
+            // listener does: after a network change the address may no longer exist, and refusing to
+            // try at all turns a recoverable situation into a permanent one.
+            let socket = UdpSocket::bind(SocketAddr::new(addr, local_port)).or_else(|_| {
+                UdpSocket::bind(SocketAddr::new(
+                    if addr.is_ipv6() {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                    } else {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                    },
+                    local_port,
+                ))
+            })
+            .map_err(|e| format!("could not bind {addr} or the whole family: {e}"))?;
             let addrs: Vec<SocketAddr> =
                 candidates.iter().copied().filter(|c| c.is_ipv6() == addr.is_ipv6()).collect();
             if addrs.is_empty() {
@@ -1350,12 +1379,10 @@ impl Connection {
             let policy = options.reconnect;
             let peer_id = peer.as_str().to_owned();
             let signaling = signaling;
-            // What the service currently believes about our addresses, so a change can be noticed.
-            let mut published = nearlink_engine::with_port(
-                &nearlink_engine::outbound_candidates(),
-                local_port,
-            );
+            let mut family_round: u64 = 0;
+            Self::listen_trace(0, &format!("thread for {family} starting"));
             std::thread::spawn(move || loop {
+                family_round += 1;
                 if worker_stopped.load(Ordering::SeqCst) {
                     return;
                 }
@@ -1369,12 +1396,53 @@ impl Connection {
                 // failure a controlled machine cannot recover from on its own. That was a real bug:
                 // the caller re-established once and then never again, because the listener had
                 // quietly stopped re-arming.
-                let Ok(socket) = UdpSocket::bind(SocketAddr::new(family, local_port)) else {
-                    if worker_stopped.load(Ordering::SeqCst) {
-                        return;
+                let socket = match UdpSocket::bind(SocketAddr::new(family, local_port)) {
+                    Ok(socket) => socket,
+                    Err(pinned_error) => {
+                        // A pinned address can simply cease to exist: a network change, an ISP
+                        // renumbering, a VPN going down. Treating that as fatal left the machine
+                        // permanently deaf -- observed as thousands of rounds of failed binds while
+                        // nothing was published and nobody was accepted, which is the one failure a
+                        // controlled machine cannot recover from on its own.
+                        //
+                        // So the pinned address is a *preference*: fall back to listening on the
+                        // whole family, which is what the machine can always do.
+                        let fallback = SocketAddr::new(
+                            if family.is_ipv6() {
+                                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                            } else {
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                            },
+                            local_port,
+                        );
+                        match UdpSocket::bind(fallback) {
+                            Ok(socket) => {
+                                Self::listen_trace(
+                                    family_round,
+                                    &format!(
+                                        "pinned {family} unavailable ({pinned_error}); listening on all                                          addresses of that family"
+                                    ),
+                                );
+                                socket
+                            }
+                            Err(fallback_error) => {
+                                // Both failed: the port really is held, or the family is unusable.
+                                // Worth the actual errors, which the earlier wording flattened into a
+                                // misleading "port busy" and cost real debugging time.
+                                Self::listen_trace(
+                                    family_round,
+                                    &format!(
+                                        "bind failed: pinned {family} -> {pinned_error}; all-addresses                                          -> {fallback_error}"
+                                    ),
+                                );
+                                if worker_stopped.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(200));
-                    continue;
                 };
 
                 // Our own coordinates, recomputed each round, and re-published when they change.
@@ -1389,16 +1457,18 @@ impl Connection {
                 //
                 // Compared rather than re-sent on a timer: `outbound_candidates` is a routing lookup
                 // and cheap, and "the set changed" is exactly the condition worth publishing.
+                // Unconditional, not "only when the set changed". Comparing first was the clever
+                // version and it did not fire in the field: after a network change that replaced the
+                // machine's address, the service went on handing out the old one and the caller went on
+                // punching at it, while the comparison saw no difference for reasons I could not
+                // establish in that run. Whatever the cause, the consequence of missing a change is
+                // that the machine becomes unreachable and cannot be found again -- so the check is
+                // gone and the registration is refreshed every round. One registration per round is
+                // cheap next to being unfindable, and it doubles as liveness for the service.
                 if let Some(server) = signaling {
                     let current =
                         nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
-                    if current != published {
-                        if Self::publish_candidates(&peer_id, server, &identity, current.clone())
-                            .is_ok()
-                        {
-                            published = current;
-                        }
-                    }
+                    let _ = Self::publish_candidates(&peer_id, server, &identity, current);
                 }
 
                 // Who has asked for us lately. Polled per round rather than once, because the
@@ -1414,6 +1484,10 @@ impl Connection {
                         callers.len()
                     );
                 }
+                Self::listen_trace(
+                    family_round,
+                    &format!("bound, {} caller(s), accepting", callers.len()),
+                );
 
                 // A short accept round so a caller arriving mid-round is noticed within seconds; the
                 // handshake still completes inside the same call.

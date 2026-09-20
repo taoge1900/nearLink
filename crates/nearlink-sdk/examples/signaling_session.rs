@@ -86,6 +86,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_port: u16 = args[4].parse().unwrap_or(0);
     let runtime = Duration::from_secs(args[5].parse().unwrap_or(600));
 
+    // `--trace` turns on the SDK's per-round listening trace. Set here rather than by the launcher
+    // because environment plumbing through a remote shell is exactly the kind of thing that fails
+    // silently: `set VAR=1 && program` did not take effect through the collaboration hub, and the
+    // variable's absence looks identical to the trace finding nothing.
+    if std::env::args().any(|a| a == "--trace") {
+        std::env::set_var("NEARLINK_LISTEN_TRACE", "1");
+    }
+
     let log_path = std::env::var("SESSION_LOG").unwrap_or_else(|_| "signaling-session.log".into());
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
     macro_rules! say {
