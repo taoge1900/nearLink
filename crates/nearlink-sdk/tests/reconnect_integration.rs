@@ -156,7 +156,9 @@ fn a_dropped_link_is_restored_by_the_sdk_without_the_caller_reconnecting() {
     //   2. the SDK restores the link (returns to Direct) without being asked.
     assert!(
         wait_for_state(&caller, LinkState::Punching, Duration::from_secs(20), "caller noticing"),
-        "the SDK must notice that the link died"
+        "the SDK must notice that the link died (caller idle {:?}, metrics {:?})",
+        caller.idle_for(),
+        caller.metrics()
     );
     assert!(
         wait_for_state(&caller, LinkState::Direct, Duration::from_secs(45), "caller restoring"),

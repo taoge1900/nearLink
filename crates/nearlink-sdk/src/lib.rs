@@ -218,8 +218,15 @@ impl Default for ConnectOptions {
 pub struct ReconnectPolicy {
     /// How many times to re-establish after a loss. `0` disables reconnection.
     pub attempts: u32,
-    /// Wait before each attempt. Reconnecting instantly tends to hit the same broken condition.
+    /// How long to wait before the first attempt after a loss.
+    ///
+    /// Doubles after each consecutive failure, up to [`ReconnectPolicy::max_backoff`], and resets when
+    /// an attempt succeeds. A fixed interval means a peer that is away for an hour is retried every
+    /// couple of seconds for that hour -- pointless traffic, and in a log a wall of identical lines
+    /// that hides whatever else happened.
     pub backoff: Duration,
+    /// Ceiling for the doubling above.
+    pub max_backoff: Duration,
     /// How often to look at whether the link is still receiving.
     pub check_interval: Duration,
     /// How long a link may receive nothing before it is *suspected* lost.
@@ -242,6 +249,7 @@ impl Default for ReconnectPolicy {
         Self {
             attempts: 0,
             backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(60),
             check_interval: Duration::from_secs(1),
             dead_after: Duration::from_secs(5),
             confirm_timeout: Duration::from_secs(1),
@@ -262,6 +270,7 @@ impl ReconnectPolicy {
         Self {
             attempts: 5,
             backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(1),
             check_interval: Duration::from_millis(200),
             // Short for a test: a drop has to be noticed in about a second rather than in the tens of
             // seconds a production interval would take.
@@ -647,6 +656,9 @@ impl Connection {
         // Publish where *we* can be reached, so the peer can punch back. Without this the attempt
         // is one-sided and only works when the peer's NAT happens to be open.
         let local_id: String = local_id.into();
+        // Before the lookup, because the registration carries our coordinates: a port chosen later
+        // would not be the one the peer was told about.
+        let local_port = Self::choose_local_port(local_port);
         let (candidates, expected) =
             Self::resolve(signaling_server, &local_id, peer.as_str(), identity, local_port)?;
 
@@ -697,6 +709,31 @@ impl Connection {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Chooses a local port to use for a whole connection.
+    ///
+    /// `local_port: 0` means "let the OS choose", which is right for a socket and wrong for an
+    /// *advertised* candidate: candidates are built by stamping a port onto the address this machine
+    /// outbound-routes from, so passing 0 publishes `address:0` -- and a peer cannot punch at port 0.
+    /// That is not cosmetic: it silently disables the half of hole punching where the peer sends
+    /// first, which is exactly the half a machine behind a NAT needs.
+    ///
+    /// One port is therefore chosen per connection and every attempt reuses it. Chosen by binding and
+    /// releasing, because the attempt must do its own binding -- the socket that opens the path is the
+    /// socket that keeps it. A race with another process is possible and non-fatal: the attempt then
+    /// fails to bind and says so, which beats advertising a port nothing will use.
+    fn choose_local_port(requested: u16) -> u16 {
+        if requested != 0 {
+            return requested;
+        }
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            0,
+        )) else {
+            return 0;
+        };
+        socket.local_addr().map(|a| a.port()).unwrap_or(0)
     }
 
     /// Registers where we can be reached and looks the peer up.
@@ -847,6 +884,7 @@ impl Connection {
         std::thread::spawn(move || {
             let registry = default_registry();
             let mut attempts_left = policy.attempts;
+            let mut wait = policy.backoff;
 
             // Let the connection's own first attempt finish first: a supervisor that established in
             // parallel would race it, and two links to one peer means one of them is a session the
@@ -865,7 +903,7 @@ impl Connection {
                     }
                     attempts_left -= 1;
 
-                    std::thread::sleep(policy.backoff);
+                    std::thread::sleep(wait);
                     if stopped.load(Ordering::SeqCst) {
                         return;
                     }
@@ -897,12 +935,15 @@ impl Connection {
                     match attempt {
                         Ok(link) => {
                             *link_slot.lock().unwrap() = Some(Arc::new(Mutex::new(link)));
+                            wait = policy.backoff;
                             Self::publish_state(&state, &observer, LinkState::Direct);
                         }
                         Err(e) => {
                             *last_error.lock().unwrap() = Some(format!("reconnect failed: {e}"));
-                            // Stay in Punching, and try again: the peer may be mid-boot, and a
-                            // connection that stopped trying would never come back.
+                            // Back off, so a peer that is away for an hour is not retried every two
+                            // seconds for that hour; stay in Punching, because a connection that
+                            // stopped trying would never come back on its own.
+                            wait = (wait * 2).min(policy.max_backoff);
                             Self::publish_state(&state, &observer, LinkState::Punching);
                         }
                     }
@@ -1192,6 +1233,9 @@ impl Connection {
         options: ConnectOptions,
     ) -> Result<Self, Error> {
         let peer = PeerId::new(peer_id);
+        // Same reasoning as the caller's: published coordinates must carry the port that will
+        // actually be listening, or nobody can reach this machine.
+        let local_port = Self::choose_local_port(local_port);
         Self::publish(peer.as_str(), signaling_server, identity, local_port)?;
         Self::start_listening(peer, identity.clone(), local_port, options, Some(signaling_server))
     }
@@ -1521,6 +1565,21 @@ impl Connection {
         };
         let link = link.lock().unwrap();
         link.recv(timeout).map_err(|_| Error::NotConnected)
+    }
+
+    /// How long since anything belonging to this session arrived.
+    ///
+    /// Different from [`Connection::state`], and the difference is one a user notices: a link can be
+    /// alive while the peer's application has stopped saying anything. A caller that needs to show
+    /// "connected, but the other side is not responding" gets that from this; a caller that only had
+    /// the connection state would have to claim one and lie about the other.
+    ///
+    /// `None` when there is no link to measure.
+    pub fn idle_for(&self) -> Option<Duration> {
+        let guard = self.link.lock().unwrap();
+        let link = guard.as_ref()?;
+        let link = link.lock().unwrap();
+        Some(link.idle_for())
     }
 
     /// Measures round-trip time on the live path and updates [`Connection::metrics`].

@@ -662,8 +662,16 @@ impl Link {
                             .send_to(&Message::Pong { session, token }.encode(), self.peer);
                     }
                     Message::Pong { .. } => self.note_rx(),
+                    // Deliberately *not* counted as arrival, and this is not a detail. A punch probe
+                    // belongs to no established session -- it is what a peer sends when it is trying to
+                    // build one, possibly across a different session id, possibly from a peer whose
+                    // previous incarnation has just died. Counting it as "this link is alive" means a
+                    // link whose peer is gone keeps looking healthy for as long as anybody anywhere
+                    // keeps probing the port; observed as a caller holding `Direct` for twenty seconds
+                    // against a listener that had been killed, because the listener's replacement was
+                    // probing it.
                     Message::Punch { .. } | Message::PunchAck { .. } => {
-                        self.note_rx();
+                        let _ = from;
                     }
                     _ => {
                         let _ = from;
@@ -721,8 +729,21 @@ impl Link {
         if let Some(queued) = self.inbox.lock().unwrap().pop_front() {
             return Ok(Some(queued));
         }
+        // An overall deadline, in addition to the per-read timeout. The per-read timeout alone only
+        // holds while the socket *goes quiet*: if datagrams keep arriving, every read returns
+        // immediately and the loop never reaches a timeout at all. Then this call -- and anything
+        // waiting on it -- blocks indefinitely, and all it takes to arrange is somebody sending
+        // anything to the port. Observed as a supervisor wedged for the length of a test run because
+        // the peer's replacement was probing the port; the rule is that a caller's timeout must hold
+        // whatever the traffic does, not only when the traffic stops.
+        let deadline = Instant::now() + timeout;
         self.socket.set_read_timeout(Some(timeout))?;
         loop {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            self.socket
+                .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
             match Self::recv_message_raw(&self.socket)? {
                 None => return Ok(None),
                 Some((buf, _from)) => {
@@ -775,8 +796,15 @@ impl Link {
             &Message::Ping { session: self.session, token }.encode(),
             self.peer,
         )?;
-        self.socket.set_read_timeout(Some(timeout))?;
+        // Same overall deadline as `recv`, and for the same reason: a stream of datagrams that are
+        // not the reply we want must not extend this call past the timeout its caller was promised.
+        let deadline = Instant::now() + timeout;
         loop {
+            if Instant::now() >= deadline {
+                return Err(LinkError::NoPathWithinBudget);
+            }
+            self.socket
+                .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
             match Self::recv_message_raw(&self.socket) {
                 Ok(Some((buf, _))) => {
                     match Message::decode(&buf) {
@@ -1224,6 +1252,56 @@ mod tests {
         assert!(
             older > fresh,
             "idleness must grow while nothing arrives: {older:?} vs {fresh:?}"
+        );
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn a_noisy_socket_cannot_extend_a_callers_timeout() {
+        // The failure this pins, which wedged a supervisor for a whole test run: the read loops used to
+        // rely on the per-read timeout, which only holds while the socket goes *quiet*. Data arriving
+        // faster than that timeout means every read returns immediately and the loop never times out,
+        // so `recv` and `measure_rtt` blocked indefinitely -- and all it takes is somebody sending
+        // anything to the port, which includes a peer's own hole-punch probes.
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+
+        let responder = thread::spawn(move || {
+            let link = Link::accept(sb, &id_b, Duration::from_secs(5)).expect("accept");
+            // A steady stream of datagrams that are *not* what A is waiting for: no reply, no pong.
+            let noise = b"not-a-nearlink-datagram";
+            let until = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < until {
+                let _ = link.send(noise);
+                thread::sleep(Duration::from_millis(5));
+            }
+            link
+        });
+
+        let link_a = Link::connect(sa, addr_b, &id_a, Duration::from_secs(5)).expect("connect");
+        // Give the noise a moment to start, so the calls below are certainly made while it is arriving.
+        thread::sleep(Duration::from_millis(200));
+
+        let started = Instant::now();
+        let rtt = link_a.measure_rtt(Duration::from_millis(300));
+        assert!(
+            rtt.is_err(),
+            "no pong is coming, so the measurement must fail rather than hang"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "measure_rtt must return within its timeout even while datagrams keep arriving; took {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let _ = link_a.recv(Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "recv must return within its timeout even while datagrams keep arriving; took {:?}",
+            started.elapsed()
         );
         responder.join().unwrap();
     }

@@ -108,6 +108,44 @@ fn two_peers_find_each_other_by_id_and_exchange_authenticated_data() {
 }
 
 #[test]
+fn a_peer_that_asks_for_any_port_still_publishes_a_real_one() {
+    // `local_port: 0` means "let the OS choose", which is right for a socket and wrong for an
+    // advertised candidate: candidates are the address this machine outbound-routes from with a port
+    // stamped on, so passing 0 through publishes `address:0` -- and nothing can punch at port 0. That
+    // silently removes the half of hole punching where the *peer* sends first, which is precisely the
+    // half a machine behind a NAT depends on. Observed in the wild as a zero-port candidate list.
+    let signal = spawn_signaling();
+
+    let listener = Connection::listen_by_id(
+        "any-port-peer",
+        signal,
+        &Identity::generate(),
+        0,
+        options(),
+    )
+    .expect("listener starts");
+
+    // Ask the service what it was told, rather than trusting the code path that told it.
+    let mut client = nearlink_signaling::Client::connect(signal).expect("client");
+    let registration = match client.lookup("any-port-peer").expect("lookup") {
+        nearlink_signaling::Response::Peer { registration } => registration,
+        other => panic!("expected the peer to be registered, got {other:?}"),
+    };
+    assert!(
+        !registration.candidates.is_empty(),
+        "a machine that can be reached must publish somewhere to be reached"
+    );
+    for candidate in &registration.candidates {
+        assert_ne!(
+            candidate.port(),
+            0,
+            "published {candidate} with port 0: a peer cannot punch at it, so this machine cannot be              reached from behind a NAT"
+        );
+    }
+    listener.stop();
+}
+
+#[test]
 fn connecting_to_an_unregistered_id_reports_offline_not_an_error() {
     // A user typing an id that is not online must get a distinguishable answer, or every typo
     // looks like a service outage.
