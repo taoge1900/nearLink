@@ -1251,13 +1251,22 @@ impl Connection {
         identity: &Identity,
         local_port: u16,
     ) -> Result<(), Error> {
+        let candidates =
+            nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
+        Self::publish_candidates(peer_id, signaling_server, identity, candidates)
+    }
+
+    /// Publishes a specific candidate set, and keeps the registration alive.
+    fn publish_candidates(
+        peer_id: &str,
+        signaling_server: SocketAddr,
+        identity: &Identity,
+        candidates: Vec<SocketAddr>,
+    ) -> Result<(), Error> {
         let registration = nearlink_signaling::Registration {
             peer_id: peer_id.to_string(),
             identity: identity.public_key().to_vec(),
-            candidates: nearlink_engine::with_port(
-                &nearlink_engine::outbound_candidates(),
-                local_port,
-            ),
+            candidates,
         };
         let mut client = nearlink_signaling::Client::connect(signaling_server)
             .map_err(|e| Error::Signaling(e.to_string()))?;
@@ -1341,6 +1350,11 @@ impl Connection {
             let policy = options.reconnect;
             let peer_id = peer.as_str().to_owned();
             let signaling = signaling;
+            // What the service currently believes about our addresses, so a change can be noticed.
+            let mut published = nearlink_engine::with_port(
+                &nearlink_engine::outbound_candidates(),
+                local_port,
+            );
             std::thread::spawn(move || loop {
                 if worker_stopped.load(Ordering::SeqCst) {
                     return;
@@ -1362,6 +1376,30 @@ impl Connection {
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 };
+
+                // Our own coordinates, recomputed each round, and re-published when they change.
+                //
+                // Re-publishing only when a link *dies* is not enough, and the gap is a whole class of
+                // real events: a network change alters which addresses this machine can be reached at
+                // while the link is still nominally alive, or while it is retrying. The service would
+                // then keep handing out coordinates that no longer exist, and callers would keep
+                // punching at them. Observed on a real pair: after the far machine's public IPv6 was
+                // removed, its registration still listed addresses that had ceased to exist, so a
+                // later restoration of the network could not be found by anyone.
+                //
+                // Compared rather than re-sent on a timer: `outbound_candidates` is a routing lookup
+                // and cheap, and "the set changed" is exactly the condition worth publishing.
+                if let Some(server) = signaling {
+                    let current =
+                        nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
+                    if current != published {
+                        if Self::publish_candidates(&peer_id, server, &identity, current.clone())
+                            .is_ok()
+                        {
+                            published = current;
+                        }
+                    }
+                }
 
                 // Who has asked for us lately. Polled per round rather than once, because the
                 // caller may have arrived a moment ago and will give up long before the next
