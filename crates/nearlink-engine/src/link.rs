@@ -856,6 +856,17 @@ impl Link {
         self.state
     }
 
+    /// The address this end's socket is bound to.
+    ///
+    /// Needed by anything that reports *where* a session is running from -- the session layer's own
+    /// bookkeeping, and a UI that names the path. `peer_addr` alone cannot answer it, and inventing
+    /// a placeholder would put a wrong address in a log or a screen.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.socket.local_addr().unwrap_or_else(|_| {
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        })
+    }
+
     /// The peer's address, as observed on the wire.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
