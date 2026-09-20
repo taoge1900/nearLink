@@ -133,6 +133,15 @@ pub struct Link {
     /// perfectly measured path. That is the same mistake as reading an unverified check as a
     /// failed one, and it is worth spending a sentinel to avoid.
     rtt_us: AtomicU64,
+    /// When a datagram was last accepted, in monotonic microseconds.
+    ///
+    /// Recorded so that liveness can be judged *passively*, from traffic that actually arrived,
+    /// rather than by sending a probe. A probe-based check has two problems, both of which were
+    /// observed on real machines: it answers the peer's liveness probes while measuring, so two
+    /// stalled ends keep each other looking alive; and it holds the socket and the lock for its whole
+    /// timeout, which starves the application sharing the link -- repeated often enough, that is a
+    /// stalled application, which is precisely what the check exists to notice.
+    last_rx_us: AtomicU64,
     /// Payloads that arrived while the caller was waiting for a control reply.
     ///
     /// A liveness probe has to read the socket to see its own Pong, and on a shared socket that
@@ -145,6 +154,17 @@ pub struct Link {
 
 /// Sentinel for "round-trip time has never been measured".
 const RTT_UNMEASURED: u64 = u64::MAX;
+
+/// Microseconds since the Unix epoch, for measuring how long ago something arrived.
+///
+/// Wall clock rather than monotonic on purpose: a link outlives nothing, but it can be created on one
+/// thread and read on another, and this is only ever used for differences of seconds.
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
 
 impl Link {
     /// Establishes a link by racing toward `peer`.
@@ -550,6 +570,11 @@ impl Link {
             received: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             rtt_us: AtomicU64::new(RTT_UNMEASURED),
+            // Started now, not at zero: a link exists because a handshake just completed, so it is
+            // alive by construction. Leaving it unset would make "has anything arrived lately"
+            // unanswerable for a peer that has had nothing to say, and a lost path on a write-only
+            // connection would then never be noticed at all.
+            last_rx_us: AtomicU64::new(now_us()),
             inbox: Mutex::new(VecDeque::new()),
         }
     }
@@ -580,6 +605,77 @@ impl Link {
         Ok(())
     }
 
+    /// Records that something arrived.
+    ///
+    /// Called for every datagram that authenticates, of any kind: a keep-alive is as good evidence
+    /// that the path works as a payload is, and requiring payloads specifically would declare an idle
+    /// session dead.
+    fn note_rx(&self) {
+        self.last_rx_us.store(now_us(), Ordering::Relaxed);
+    }
+
+    /// How long since anything arrived on this link.
+    ///
+    /// Measured from establishment for a link that has received nothing, so the answer is always a
+    /// duration rather than an unanswerable "unknown" -- which a caller could only mishandle.
+    ///
+    /// Worth distinguishing from *liveness*: a link can be perfectly alive while its peer's
+    /// application has stopped saying anything. This is the application-level signal, and a caller
+    /// that cares about a peer being unresponsive wants this rather than the connection state.
+    pub fn idle_for(&self) -> std::time::Duration {
+        let last = self.last_rx_us.load(Ordering::Relaxed);
+        std::time::Duration::from_micros(now_us().saturating_sub(last))
+    }
+
+    /// Services the link for a short while without consuming its stream.
+    ///
+    /// Answers keep-alives, records that traffic arrived, and **queues** any application payloads it
+    /// sees for the next [`Link::recv`] rather than returning or dropping them. That combination is
+    /// what a supervisor needs: a link whose application never reads still has to be *serviced* --
+    /// otherwise nothing records arrivals, and "has anything arrived lately" cannot be answered at
+    /// all, so a lost path would never be noticed on a write-only connection.
+    ///
+    /// Deliberately does not *send* anything. An earlier version measured liveness by probing, which
+    /// also answered the peer's probes while measuring: two ends whose applications had both stopped
+    /// kept each other looking alive, which is exactly the failure a liveness check exists to catch.
+    pub fn pump(&self, timeout: Duration) -> Result<(), LinkError> {
+        self.socket.set_read_timeout(Some(timeout))?;
+        // One datagram per call is enough to keep the timestamp moving and is the least intrusive:
+        // this shares the socket with the application.
+        match Self::recv_message_raw(&self.socket) {
+            Ok(None) => Ok(()),
+            Ok(Some((buf, from))) => {
+                let Ok(msg) = Message::decode(&buf) else {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                };
+                match msg {
+                    data @ Message::Data { .. } => {
+                        if let Some(plain) = self.accept_data(data) {
+                            self.inbox.lock().unwrap().push_back(plain);
+                        }
+                    }
+                    Message::Ping { session, token } if session == self.session => {
+                        self.note_rx();
+                        let _ = self
+                            .socket
+                            .send_to(&Message::Pong { session, token }.encode(), self.peer);
+                    }
+                    Message::Pong { .. } => self.note_rx(),
+                    Message::Punch { .. } | Message::PunchAck { .. } => {
+                        self.note_rx();
+                    }
+                    _ => {
+                        let _ = from;
+                        self.rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Decrypts and validates an application payload.
     ///
     /// Shared by `recv` and by the liveness probe so that neither can skip the replay check or
@@ -605,6 +701,7 @@ impl Link {
                 *highest = seq;
                 drop(highest);
                 self.received.fetch_add(1, Ordering::Relaxed);
+                self.note_rx();
                 Some(plain)
             }
             Err(_) => {
@@ -648,12 +745,15 @@ impl Link {
                             continue;
                         }
                         Message::Ping { session, token } if session == self.session => {
+                            self.note_rx();
                             let _ = self.socket.send_to(
                                 &Message::Pong { session, token }.encode(),
                                 self.peer,
                             );
                         }
-                        Message::Pong { .. } => {}
+                        Message::Pong { .. } => {
+                            self.note_rx();
+                        }
                         _ => {
                             self.rejected.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1086,6 +1186,46 @@ mod tests {
         let accepted = accepting.join().unwrap().expect("accept must complete");
         assert_eq!(link.peer_identity(), pk_b);
         assert_eq!(accepted.peer_identity(), pk_a);
+    }
+
+    #[test]
+    fn idleness_is_measured_from_traffic_that_arrived() {
+        // Liveness must be judged from what actually arrived, not from a probe. A probe answers the
+        // peer's probes while it measures, so two stalled ends keep each other looking alive -- seen
+        // on real machines as a caller reporting `Direct` for thirteen minutes against a peer whose
+        // application had stopped.
+        let (sa, sb) = loopback_pair();
+        let addr_b = sb.local_addr().unwrap();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+
+        let responder = thread::spawn(move || {
+            let link = Link::accept(sb, &id_b, Duration::from_secs(5)).expect("accept");
+            link.send(b"hello").expect("send");
+            thread::sleep(Duration::from_millis(1200));
+            link
+        });
+
+        let link_a = Link::connect(sa, addr_b, &id_a, Duration::from_secs(5)).expect("connect");
+        assert!(
+            link_a.idle_for() < Duration::from_millis(200),
+            "measured from establishment, so a fresh link is barely idle"
+        );
+
+        // Read the payload: now something has arrived, and idleness restarts from it.
+        let got = link_a.recv(Duration::from_secs(2)).expect("recv").expect("payload");
+        assert_eq!(got, b"hello");
+        let fresh = link_a.idle_for();
+        assert!(fresh < Duration::from_millis(500), "just received, so barely idle: {fresh:?}");
+
+        // Then nothing more arrives, and the age of the last arrival grows past any threshold.
+        thread::sleep(Duration::from_millis(600));
+        let older = link_a.idle_for();
+        assert!(
+            older > fresh,
+            "idleness must grow while nothing arrives: {older:?} vs {fresh:?}"
+        );
+        responder.join().unwrap();
     }
 
     #[test]

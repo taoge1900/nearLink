@@ -220,10 +220,23 @@ pub struct ReconnectPolicy {
     pub attempts: u32,
     /// Wait before each attempt. Reconnecting instantly tends to hit the same broken condition.
     pub backoff: Duration,
-    /// How often to check that the live link is still alive.
-    pub probe_interval: Duration,
-    /// How long a liveness check may take before the link is declared dead.
-    pub probe_timeout: Duration,
+    /// How often to look at whether the link is still receiving.
+    pub check_interval: Duration,
+    /// How long to wait for an answer when nudging a suspected link.
+    ///
+    /// The nudge is not the liveness test -- `dead_after` is -- it is a way to tell "this peer has
+    /// nothing to say" from "this peer is gone". A session that is idle because neither side has
+    /// traffic is healthy, and treating its silence as death would reconnect it every few seconds.
+    pub nudge_timeout: Duration,
+    /// How long a link may receive nothing before it counts as lost.
+    ///
+    /// Judged from traffic that actually arrived. An earlier version probed the peer instead, and it
+    /// was wrong in both directions: the probe answered the peer's probes while it measured, so two
+    /// stalled ends kept each other looking alive -- observed as a caller holding `Direct` for
+    /// thirteen minutes against a peer whose application had stopped; and the probe held the socket
+    /// and the lock for its whole timeout, which starves the application sharing the link and can
+    /// itself cause the stall the check exists to notice.
+    pub dead_after: Duration,
 }
 
 impl Default for ReconnectPolicy {
@@ -231,8 +244,9 @@ impl Default for ReconnectPolicy {
         Self {
             attempts: 0,
             backoff: Duration::from_secs(2),
-            probe_interval: Duration::from_secs(3),
-            probe_timeout: Duration::from_secs(2),
+            check_interval: Duration::from_secs(1),
+            nudge_timeout: Duration::from_secs(2),
+            dead_after: Duration::from_secs(10),
         }
     }
 }
@@ -250,8 +264,11 @@ impl ReconnectPolicy {
         Self {
             attempts: 5,
             backoff: Duration::from_millis(200),
-            probe_interval: Duration::from_millis(400),
-            probe_timeout: Duration::from_millis(400),
+            check_interval: Duration::from_millis(200),
+            nudge_timeout: Duration::from_millis(400),
+            // Short for a test: a drop has to be noticed in about a second rather than in the tens of
+            // seconds a production interval would take.
+            dead_after: Duration::from_millis(800),
         }
     }
 }
@@ -724,41 +741,31 @@ impl Connection {
     /// The counter is only trusted when it has actually had a chance to move, and a probe confirms
     /// before anything is torn down: a caller that is briefly between reads also freezes the counter,
     /// and reconnecting a healthy link is worse than waiting one more interval.
-    fn link_is_dead(
-        link: &Arc<Mutex<nearlink_engine::Link>>,
-        probe_interval: Duration,
-        probe_timeout: Duration,
-    ) -> bool {
-        // Two strikes, not one. A single failed probe is weak evidence: the peer may be busy, or
-        // between reads, or its reply may simply have been lost -- and the cost of being wrong is
-        // tearing down a healthy session and punching a new one. Measured as a flake before this:
-        // an end whose peer had not started reading yet was declared dead on the first timeout, and
-        // the link it discarded was the one the application was in the middle of using.
-        for _ in 0..2 {
-            let before = match link.lock() {
-                Ok(l) => l.metrics().received,
-                // A poisoned lock means another thread panicked holding it. The link is not usable,
-                // and pretending otherwise would keep a dead session in the slot.
-                Err(_) => return true,
-            };
-            std::thread::sleep(probe_interval);
-            let after = match link.lock() {
-                Ok(l) => l.metrics().received,
-                Err(_) => return true,
-            };
-            if after != before {
-                return false;
-            }
-            match link.lock() {
-                Ok(l) => {
-                    if l.measure_rtt(probe_timeout).is_ok() {
-                        return false;
-                    }
-                }
-                Err(_) => return true,
-            }
+    fn link_is_dead(link: &Arc<Mutex<nearlink_engine::Link>>, policy: &ReconnectPolicy) -> bool {
+        if !Self::idle_past(link, policy.dead_after) {
+            return false;
         }
-        true
+        // Silence is suspicion, not proof: an idle session has nothing to say and is entitled to say
+        // nothing. One nudge settles it -- a peer that is there answers, and a peer that is gone
+        // cannot. This is the only place a probe is used, and it is not what liveness is measured
+        // from: what arrives (or does not) is.
+        match link.lock() {
+            Ok(l) => {
+                let _ = l.measure_rtt(policy.nudge_timeout);
+            }
+            // A poisoned lock means another thread panicked holding it; the link is not usable, and
+            // pretending otherwise would keep a dead session in the slot.
+            Err(_) => return true,
+        }
+        Self::idle_past(link, policy.dead_after)
+    }
+
+    /// Whether nothing has arrived for longer than `dead_after`.
+    fn idle_past(link: &Arc<Mutex<nearlink_engine::Link>>, dead_after: Duration) -> bool {
+        match link.lock() {
+            Ok(l) => l.idle_for() >= dead_after,
+            Err(_) => true,
+        }
     }
 
     /// Keeps a connection connected: establishes it when there is no link, replaces it when it dies.
@@ -852,12 +859,17 @@ impl Connection {
                 let Some(link) = link_slot.lock().unwrap().clone() else {
                     continue;
                 };
-                if Self::link_is_dead(&link, policy.probe_interval, policy.probe_timeout) {
+                if Self::link_is_dead(&link, &policy) {
                     // Report the loss as what it is: back to punching, not still direct. A UI left
                     // showing "connected" for the length of a reconnect would be lying.
                     Self::publish_state(&state, &observer, LinkState::Punching);
                     *link_slot.lock().unwrap() = None;
                     drop(link);
+                } else {
+                    // Serviced rather than merely waited on: a link nobody reads records no arrivals,
+                    // so "has anything arrived lately" would have no answer on a write-only
+                    // connection and a lost path would never be noticed.
+                    let _ = link.lock().unwrap().pump(policy.check_interval);
                 }
             }
         });
@@ -1230,8 +1242,19 @@ impl Connection {
 
                 // A fresh socket per round: `accept` consumes the socket, and after a drop the old
                 // mapping is dead anyway -- the same reason a reconnect never reuses one.
+                //
+                // A bind that fails is retried rather than fatal. The port can still be held by the
+                // link this thread just released, if the application happens to be inside a `recv` on
+                // it -- and giving up here leaves the machine permanently deaf, which is the one
+                // failure a controlled machine cannot recover from on its own. That was a real bug:
+                // the caller re-established once and then never again, because the listener had
+                // quietly stopped re-arming.
                 let Ok(socket) = UdpSocket::bind(SocketAddr::new(family, local_port)) else {
-                    return;
+                    if worker_stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
                 };
 
                 // Who has asked for us lately. Polled per round rather than once, because the
@@ -1287,10 +1310,16 @@ impl Connection {
                         // socket promptly, and a single probe that sleeps the whole interval would
                         // hold it for that long after the caller asked for shutdown.
                         while !worker_stopped.load(Ordering::SeqCst) {
-                            let slice = policy.probe_interval.min(Duration::from_millis(100));
-                            if Self::link_is_dead(&shared, slice, policy.probe_timeout) {
+                            if Self::link_is_dead(&shared, &policy) {
                                 break;
                             }
+                            // Serviced rather than slept on, and sliced so that a stop request
+                            // releases the socket promptly: the same port is normally bound again
+                            // immediately by the same program restarting.
+                            let _ = shared
+                                .lock()
+                                .unwrap()
+                                .pump(policy.check_interval.min(Duration::from_millis(100)));
                         }
 
                         if worker_stopped.load(Ordering::SeqCst) {
