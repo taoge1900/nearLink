@@ -120,8 +120,21 @@ pub struct Link {
     state: LinkState,
     /// Monotonic send counter: the AES-GCM nonce source. See `crypto::SessionKey::seal`.
     send_counter: AtomicU64,
-    /// Highest sequence number accepted so far, for replay rejection.
-    highest_seq: Mutex<u32>,
+    /// Receive-side ordering window, for replay rejection *and* reorder tolerance.
+    ///
+    /// Previously this was a bare `highest_seq` and anything below the newest seen sequence was
+    /// rejected, which made ordinary IP reordering indistinguishable from a replay and silently
+    /// discarded genuine data. Bursts of file-sized traffic reorder datagrams as a matter of
+    /// course, so the engine now accepts anything inside [`RECV_WINDOW`] sequence numbers of the
+    /// newest, de-duplicating exactly-once within the window and rejecting only what is older.
+    ///
+    /// Two properties callers must know, both deliberate:
+    /// - Delivery order is **arrival order**, not send order. Exact ordering is the caller's job,
+    ///   by the payload's own identifiers — the session framing layer above this engine does
+    ///   exactly that, and a caller that assumed byte-order continuity would corrupt its frames.
+    /// - Sequence wrap (u32) remains unhandled, as it was before: at 100 datagrams/s the counter
+    ///   outlives the longest session this engine is expected to carry.
+    recv_window: Mutex<RecvWindow>,
     sent: AtomicU64,
     received: AtomicU64,
     rejected: AtomicU64,
@@ -154,6 +167,81 @@ pub struct Link {
 
 /// Sentinel for "round-trip time has never been measured".
 const RTT_UNMEASURED: u64 = u64::MAX;
+
+/// How far behind the newest seen sequence number a datagram may arrive and still be delivered.
+///
+/// 2048 datagrams at the engine's 1200-byte ceiling is ~2.4 MB of in-flight reordering tolerance,
+/// which covers what IP-layer reordering does to a bulk burst on a real path while still keeping
+/// the "older than that is a replay" property that gives the window its security meaning.
+const RECV_WINDOW: u32 = 2048;
+
+/// A sliding exact-once receive window over sequence numbers.
+///
+/// Pure logic, unit-tested directly: injecting reordering through a real socket cannot be made
+/// deterministic, and the property that matters — which seq values are accepted — does not depend
+/// on the socket at all.
+#[derive(Debug)]
+struct RecvWindow {
+    highest: Option<u32>,
+    /// Bit `b` of word `w` is set when sequence `highest - (w * 64 + b)` has been seen.
+    seen: [u64; (RECV_WINDOW / 64) as usize],
+}
+
+impl RecvWindow {
+    fn new() -> Self {
+        Self { highest: None, seen: [0; (RECV_WINDOW / 64) as usize] }
+    }
+
+    /// Accepts `seq` if it is new and within the window; rejects duplicates, replays older than
+    /// the window, and reorders older than the window — all three identically, because at that
+    /// distance they are indistinguishable.
+    fn accept(&mut self, seq: u32) -> bool {
+        let Some(highest) = self.highest else {
+            self.highest = Some(seq);
+            self.seen[0] = 1;
+            return true;
+        };
+        if seq > highest {
+            self.advance(highest, seq - highest);
+            return true;
+        }
+        let offset = highest - seq;
+        if offset >= RECV_WINDOW {
+            return false;
+        }
+        let (w, b) = ((offset / 64) as usize, (offset % 64) as u32);
+        if self.seen[w] & (1 << b) != 0 {
+            return false;
+        }
+        self.seen[w] |= 1 << b;
+        true
+    }
+
+    /// Moves the window so `seq` becomes the new highest, shifting the seen bits down by `delta`.
+    ///
+    /// A bit that was at offset `o` is at offset `o + delta` afterwards, so new word `i` draws its
+    /// bits from old words `i - word_shift` (same word, `<<`) and `i - word_shift - 1` (the bits
+    /// that spill across the word boundary, `>>`). Everything the shift pushes past the window's
+    /// end is dropped — at that distance a retransmission is indistinguishable from a replay.
+    fn advance(&mut self, old_highest: u32, delta: u32) {
+        let words = self.seen.len();
+        let word_shift = (delta / 64) as usize;
+        let bit_shift = (delta % 64) as u32;
+        let mut shifted = [0u64; (RECV_WINDOW / 64) as usize];
+        if word_shift < words {
+            for i in word_shift..words {
+                let mut v = self.seen[i - word_shift] << bit_shift;
+                if bit_shift > 0 && i > word_shift {
+                    v |= self.seen[i - word_shift - 1] >> (64 - bit_shift);
+                }
+                shifted[i] = v;
+            }
+        }
+        self.seen = shifted;
+        self.seen[0] |= 1; // the new highest itself
+        self.highest = Some(old_highest + delta);
+    }
+}
 
 /// Microseconds since the Unix epoch, for measuring how long ago something arrived.
 ///
@@ -557,6 +645,13 @@ impl Link {
         key: SessionKey,
         peer_identity: [u8; IDENTITY_KEY_LEN],
     ) -> Self {
+        // Enlarge the kernel buffers before anything flows. Bulk traffic above this engine runs a
+        // reliability layer that retransmits what is lost, and with the OS defaults (64 KiB on
+        // Windows) a fast burst is dropped by the *local* kernel before the network is involved —
+        // loss the retransmit machinery then pays for. Best-effort by design: a refusal changes
+        // performance, never correctness.
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = socket2::SockRef::from(&socket).set_send_buffer_size(4 * 1024 * 1024);
         Self {
             socket,
             peer,
@@ -565,7 +660,7 @@ impl Link {
             peer_identity,
             state: LinkState::Direct,
             send_counter: AtomicU64::new(0),
-            highest_seq: Mutex::new(0),
+            recv_window: Mutex::new(RecvWindow::new()),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -699,15 +794,14 @@ impl Link {
         let counter = seq as u64;
         match self.key.open(counter, &nonce, &ciphertext) {
             Ok(plain) => {
-                let mut highest = self.highest_seq.lock().unwrap();
-                if seq < *highest {
-                    // Replay, or reordering beyond what is tolerated. Counted separately from an
-                    // auth failure: the packet was genuine, it just arrived twice.
+                let accepted = self.recv_window.lock().unwrap().accept(seq);
+                if !accepted {
+                    // Duplicate, replay, or reorder older than the window — counted the same as
+                    // before the window existed, because at this distance they are indistinguishable
+                    // and all three mean "do not deliver".
                     self.rejected.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-                *highest = seq;
-                drop(highest);
                 self.received.fetch_add(1, Ordering::Relaxed);
                 self.note_rx();
                 Some(plain)
@@ -993,6 +1087,69 @@ mod tests {
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
         (a, b)
     }
+
+    #[test]
+    fn recv_window_accepts_reordering_within_the_window() {
+        // The property file transfer depends on: a burst that the network reorders is delivered,
+        // exactly once each, without being mistaken for a replay.
+        let mut w = RecvWindow::new();
+        assert!(w.accept(1));
+        assert!(w.accept(3), "ahead-of-highest is normal");
+        assert!(w.accept(2), "a datagram that arrives one behind the newest is reordering, not replay");
+        assert!(!w.accept(2), "the same datagram twice is a duplicate");
+        assert!(w.accept(3000), "jumping far ahead shifts the window");
+        assert!(!w.accept(3), "a datagram from before the jump, now beyond the window's reach");
+    }
+
+    #[test]
+    fn recv_window_matches_an_exact_once_oracle_over_bursty_traffic() {
+        // The window is bit arithmetic, and bit arithmetic is where hand-computed expectations go
+        // to die. This property test compares it against a trivially-correct oracle -- a HashSet
+        // plus "within RECV_WINDOW of the newest" -- over deterministic pseudo-random traffic
+        // that advances, lags, repeats and jumps like a real burst does.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut xorshift = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut w = RecvWindow::new();
+        let mut delivered = std::collections::HashSet::new();
+        let mut highest = 0u32;
+        for _ in 0..20_000 {
+            let seq = match xorshift() % 100 {
+                0..=59 => highest + (xorshift() % 4) as u32,         // the common case: steady advance
+                60..=79 => highest.saturating_sub((xorshift() % 300) as u32), // lagging reorders
+                _ => highest + (xorshift() % 5000) as u32,           // occasional big jumps
+            };
+            let accepted = w.accept(seq);
+            let within_window = seq > highest || highest - seq < RECV_WINDOW;
+            let oracle = within_window && !delivered.contains(&seq);
+            assert_eq!(accepted, oracle, "seq={seq} highest={highest}");
+            if accepted {
+                delivered.insert(seq);
+            }
+            if seq > highest {
+                highest = seq;
+            }
+        }
+    }
+
+    #[test]
+    fn recv_window_boundary_is_exclusive_at_the_reach() {
+        let mut w = RecvWindow::new();
+        w.accept(50);
+        w.accept(50 + RECV_WINDOW);
+        // The jump puts the old value exactly one past the last in-window offset: the bit has
+        // shifted out of the window, so the datagram is treated as too old, not as seen.
+        assert!(!w.accept(50));
+        // One inside the edge is still accepted exactly once.
+        let edge = 50 + RECV_WINDOW - 1;
+        assert!(w.accept(edge));
+        assert!(!w.accept(edge));
+    }
+
 
     #[test]
     fn two_peers_punch_through_and_exchange_encrypted_data() {
