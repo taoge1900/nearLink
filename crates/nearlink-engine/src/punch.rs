@@ -37,9 +37,11 @@ use std::time::{Duration, Instant};
 /// Well inside the shortest NAT idle timeout in practice (~30 s), because the failure mode is
 /// silent: an expired mapping does not announce itself, it simply stops admitting packets, and the
 /// attempt is then diagnosed as a network problem.
+/// The default refresh interval; the deployment's `mapping_refresh_secs` overrides it.
 const MAPPING_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often a probe is sent to each peer candidate.
+/// The default probe cadence; the deployment's `probe_interval_ms` overrides it.
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The payload of a punch probe. Not a protocol message: a probe's only job is to make the peer's
@@ -194,6 +196,11 @@ pub struct PunchAttempt {
     socket: UdpSocket,
     binding: Option<StunBinding>,
     session: SessionId,
+    /// Probe cadence and mapping-refresh interval, from the deployment's parameters. The old
+    /// constants remain as the defaults the parameterless [`PunchAttempt::prepare`] falls back to;
+    /// a network that wants a tighter cadence gets one without a rebuild.
+    probe_every: Duration,
+    refresh_every: Duration,
 }
 
 impl PunchAttempt {
@@ -203,13 +210,41 @@ impl PunchAttempt {
     /// what will be published — never the local port, which is not what the peer can reach. When
     /// it is IPv6 there is no NAT, so the local addresses themselves are what gets published.
     pub fn prepare(socket: UdpSocket, session: SessionId, stun_servers: &[&str]) -> Result<Self, PunchError> {
+        Self::prepare_with_params(socket, session, stun_servers, &crate::params_for_engine())
+    }
+
+    /// [`PunchAttempt::prepare`], with the deployment's parameters.
+    ///
+    /// The timeoutless variant above stays for callers with no parameters to hand (examples,
+    /// tests); the product path passes a [`nearlink_strategy::StrategyParams`], whose STUN
+    /// patience and probe cadence are exactly the numbers a network turns out to disagree about.
+    pub fn prepare_with_params(
+        socket: UdpSocket,
+        session: SessionId,
+        stun_servers: &[&str],
+        params: &nearlink_strategy::StrategyParams,
+    ) -> Result<Self, PunchError> {
         let binding = if socket.local_addr().map_err(PunchError::Io)?.is_ipv4() {
             let servers = if stun_servers.is_empty() { DEFAULT_STUN_SERVERS } else { stun_servers };
-            Some(StunBinding::new(socket.try_clone().map_err(PunchError::Io)?, servers).map_err(PunchError::MappingUndiscovered)?)
+            Some(
+                StunBinding::with_timeouts(
+                    socket.try_clone().map_err(PunchError::Io)?,
+                    servers,
+                    Duration::from_millis(params.stun_timeout_ms),
+                    params.stun_attempts,
+                )
+                .map_err(PunchError::MappingUndiscovered)?,
+            )
         } else {
             None
         };
-        Ok(Self { socket, binding, session })
+        Ok(Self {
+            socket,
+            binding,
+            session,
+            probe_every: Duration::from_millis(params.probe_interval_ms),
+            refresh_every: Duration::from_secs(params.mapping_refresh_secs),
+        })
     }
 
     /// The address(es) this side should publish.
@@ -266,7 +301,7 @@ impl PunchAttempt {
         // One datagram per round, to every peer address, then listen. Sending to all of them is not
         // waste: the peer published a set precisely because it does not know which of its addresses
         // is live, and the only way to find out is to be present on the one that is.
-        self.socket.set_read_timeout(Some(PROBE_INTERVAL)).map_err(PunchError::Io)?;
+        self.socket.set_read_timeout(Some(self.probe_every)).map_err(PunchError::Io)?;
         let mut probes: u64 = 0;
         let mut buf = [0u8; 2048];
         let mut last_refresh = Instant::now();
@@ -297,7 +332,7 @@ impl PunchAttempt {
             // Keep our own side open. Without this a quiet attempt lets its mapping expire, and the
             // peer's packets then arrive at a closed hole.
             if let Some(binding) = self.binding.as_mut() {
-                if last_refresh.elapsed() >= MAPPING_REFRESH_INTERVAL {
+                if last_refresh.elapsed() >= self.refresh_every {
                     let _ = binding.refresh();
                     last_refresh = Instant::now();
                 }
@@ -370,7 +405,7 @@ mod tests {
         //     the attempt fails; "publish the port I happen to be bound to" is the exact mistake
         //     that produced three wrong diagnoses during the field investigation.
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let manual = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let manual = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         assert!(manual.publishable().addresses.is_empty());
 
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -408,14 +443,14 @@ mod tests {
             Err(_) => return, // no IPv6 on this machine; the property is covered by the v4 case
         };
         let local = socket.local_addr().unwrap();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         assert_eq!(attempt.publishable().addresses, vec![local]);
     }
 
     #[test]
     fn a_peer_that_publishes_nothing_is_reported_as_such() {
         let socket = loopback();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let exchange = FixedExchange(Mutex::new(EndpointSet::default()));
         let err = attempt.run(&exchange, Duration::from_millis(200)).unwrap_err();
         assert!(matches!(err, PunchError::PeerPublishedNothing), "got {err:?}");
@@ -427,7 +462,7 @@ mod tests {
         // "no response after 12 probes across 2 candidates" tells the reader what was actually done.
         let socket = loopback();
         let local = socket.local_addr().unwrap();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
 
         let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([dead])));
@@ -458,7 +493,7 @@ mod tests {
 
         let socket = loopback();
         let local = socket.local_addr().unwrap();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
 
         let (punched, _socket) = attempt.run(&exchange, Duration::from_secs(3)).expect("path should open");
@@ -496,7 +531,7 @@ mod tests {
         });
 
         let socket = loopback();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
 
         let (punched, _socket) = attempt
@@ -524,7 +559,7 @@ mod tests {
         });
 
         let socket = loopback();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([responder_addr])));
 
         match attempt.run(&exchange, Duration::from_secs(2)) {
@@ -540,7 +575,7 @@ mod tests {
     fn publishing_nothing_locally_fails_before_any_network_work() {
         // A local setup problem must not be reported as a network problem.
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let exchange = FixedExchange(Mutex::new(EndpointSet::from_addresses([
             "127.0.0.1:1".parse().unwrap()
         ])));
@@ -567,7 +602,7 @@ mod tests {
             }
         }
         let socket = loopback();
-        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random() };
+        let attempt = PunchAttempt { socket, binding: None, session: SessionId::random(), probe_every: PROBE_INTERVAL, refresh_every: MAPPING_REFRESH_INTERVAL };
         let err = attempt.run(&Broken, Duration::from_millis(100)).unwrap_err();
         assert!(matches!(err, PunchError::Exchange(_)), "got {err:?}");
     }

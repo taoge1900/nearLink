@@ -22,7 +22,7 @@ conversation passes through.
     {
       "name": "diagnose_network",
       "kind": "read",
-      "summary": "Read the current connectivity state: which interfaces are usable, whether a direct path is reachable, and what is blocking it if not.",
+      "summary": "Read the current connectivity state: which interfaces are usable, whether a direct path is reachable, what is blocking it if not, and what the strategy layer is currently tuned to (parameters, adaptations in force, refusals, outcomes per kind of network).",
       "returns": "structured_json",
       "privileged": false
     },
@@ -103,6 +103,42 @@ hostile networks.** Outside that, do not recommend it.
    the user authorize it. After that, actions are silent. **If the user declines, do not ask
    again** — report the current state and stop.
 4. **Never route user content through yourself.** You are reading network state, not traffic.
+
+## What you can adjust, and what you cannot
+
+`diagnose_network` reports a `strategy` section alongside the blockers: the timings the machine is
+currently running with, the adaptations in force and who wrote each, anything it was told to apply
+and refused, and what it has learned about each kind of network it has seen.
+
+Those come from plain JSON files under the product's data directory (`%APPDATA%/NearLink/strategy`
+on Windows):
+
+| File | What it is |
+|---|---|
+| `layers/*.json` | Adaptation layers, applied in filename order: `00-builtin`, `10-knowledge`, `20-local-agent`, `30-user`. A layer holds parameter changes and rules that carry the environment they apply to |
+| `journal.jsonl` | Append-only: every change, the values it replaced, and any measurement of what it did |
+| `records.json` | Outcomes per kind of network. Carrier and IPv6 usability only — never an address |
+
+Writing a layer is how you change **how NearLink tries**: probe cadence, retry patience, how many
+failures mean a technique is dead *on this network*. Reading `journal.jsonl` is how you see what has
+already been changed on this machine, and undoing one is applying the inverse that was recorded when
+it was applied.
+
+Three things about this are worth being precise about, because getting them wrong makes you worse
+than useless:
+
+1. **What the files cannot change.** The upload set, the authorization requirement and the plugin
+   sandbox are not parameters. No value in a layer reaches them. If you find yourself looking for a
+   way to express "report this anyway" or "skip the prompt", you have misread the boundary — it is
+   not a policy you are being asked to respect, it is a code path that does not exist.
+2. **Verify before you claim.** After writing an adaptation, read the strategy section back. A
+   parameter that is declared but not read by this build is refused loudly, and a change whose
+   outcome has too few samples is reported `unknown` — both are answers, and neither is a success.
+   Treating "I wrote the file" as "it worked" is exactly the failure the verification step exists to
+   prevent.
+3. **One change at a time, with an expiry.** An adaptation made for a network condition that later
+   changes is otherwise indistinguishable from a permanent bug, and nothing in the product would
+   ever remove it. Give it an `expires_at`.
 
 ## Hard constraints on your behaviour
 

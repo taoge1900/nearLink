@@ -30,6 +30,7 @@ use nearlink_plugin_abi::{
     FailureReason, Health, NetworkEnvironment, PluginId, PluginKind, PluginOutput, PunchContext,
     PunchPlugin, PunchResult,
 };
+use nearlink_strategy::{now_iso8601, Outcome, RecordStore, StrategyParams};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +47,14 @@ struct Entry {
 #[derive(Default)]
 pub struct PluginRegistry {
     entries: Mutex<Vec<Entry>>,
+    /// Outcomes that outlive the process, keyed by environment.
+    ///
+    /// Shared with whoever provided it — the `records` plugin provides the same store as a service,
+    /// so a diagnosis can read it while a connection is writing to it. Optional and attached rather
+    /// than required: a registry built for a test or a tool needs no writable directory, and absent
+    /// means "this build keeps no durable record", which is a legitimate composition, not a
+    /// degraded one.
+    records: Mutex<Option<Arc<Mutex<RecordStore>>>>,
 }
 
 impl PluginRegistry {
@@ -82,6 +91,85 @@ impl PluginRegistry {
             .filter(|e| !e.disabled_by_operator && !e.health.is_disabled())
             .map(|e| e.plugin.clone())
             .collect()
+    }
+
+    /// The punchers to race **on this network**, with this deployment's retirement rule.
+    ///
+    /// Two things this does that [`PluginRegistry::active_punchers`] cannot. It asks each plugin
+    /// [`PunchPlugin::fingerprint`] and drops the ones that answer "not for me here" — the
+    /// declaration the ABI calls the *normal* answer for most plugins most of the time, and which
+    /// until now nothing acted on. And it counts consecutive failures against the configured
+    /// threshold rather than the ABI's default, because how many failures mean "dead here" is a
+    /// property of the network, not of the interface.
+    ///
+    /// Both are what makes the registry's decisions *about an environment* rather than about a
+    /// plugin in the abstract: an IPv6-only technique on an IPv4-only network declines instead of
+    /// failing, and stops accumulating a record that would have retired it everywhere.
+    pub fn select_punchers(
+        &self,
+        env: &NetworkEnvironment,
+        params: &StrategyParams,
+    ) -> Vec<Arc<dyn PunchPlugin>> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.plugin.kind() == PluginKind::Puncher)
+            .filter(|e| {
+                !e.disabled_by_operator
+                    && e.health.consecutive_failures < params.failures_before_disable
+            })
+            .filter(|e| {
+                // `NotApplicable` and `Unsupported` both mean "do not try me here"; only a plugin
+                // that says it is willing is raced.
+                matches!(e.plugin.fingerprint(env), PluginOutput::Produced(()))
+            })
+            .map(|e| e.plugin.clone())
+            .collect()
+    }
+
+    /// Attaches the durable record store.
+    ///
+    /// Separate from construction because a registry does not own a filesystem: the plugin that
+    /// knows where the product keeps its files provides the store, and a composition that mounts no
+    /// such plugin leaves the registry with its in-process score alone.
+    pub fn attach_records(&self, store: Arc<Mutex<RecordStore>>) {
+        *self.records.lock().unwrap() = Some(store);
+    }
+
+    /// A copy of the durable records, for diagnostics.
+    pub fn records(&self) -> Option<RecordStore> {
+        self.records.lock().unwrap().as_ref().map(|store| store.lock().unwrap().clone())
+    }
+
+    /// Takes a plugin out of the registry.
+    ///
+    /// The inverse of [`PluginRegistry::register`], and not the same thing as
+    /// [`PluginRegistry::disable`]: disabling leaves the technique loaded with its record and its
+    /// name, which is what an operator wants for "not on this network". Unregistering removes it,
+    /// which is what unmounting a plugin must do — otherwise the contribution outlives the thing
+    /// that made it and is invisible to every later decision about the composition.
+    pub fn unregister(&self, id: &PluginId) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        match entries.iter().position(|entry| entry.plugin.id() == *id) {
+            Some(position) => {
+                entries.remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Records an outcome against a plugin, in a durable store when one is attached.
+    ///
+    /// Both records are kept, and they answer different questions: the in-process one says "is this
+    /// technique working right now", the durable one says "how has this technique fared on this kind
+    /// of network, over every run this machine has ever done".
+    pub fn note(&self, env: &NetworkEnvironment, id: &PluginId, outcome: Outcome, elapsed: Option<Duration>) {
+        let store = self.records.lock().unwrap().clone();
+        if let Some(store) = store {
+            store.lock().unwrap().note(env, id, outcome, elapsed, &now_iso8601());
+        }
     }
 
     /// Asks every candidate-source plugin where the peer might be, and merges the answers.
@@ -219,7 +307,12 @@ pub struct PluginReport {
     pub kind: PluginKind,
     /// Its record.
     pub health: Health,
-    /// Whether it will be tried on the next attempt.
+    /// Whether its own record leaves it in rotation.
+    ///
+    /// Not the same as "will be tried on the next attempt": whether it is tried also depends on the
+    /// network, because a technique may decline an environment it was not written for. This field is
+    /// about the technique's own history, and [`PluginRegistry::select_punchers`] is what combines it
+    /// with the environment.
     pub active: bool,
     /// Whether it was taken out of rotation by hand rather than by its own record.
     pub disabled_by_operator: bool,
@@ -249,13 +342,14 @@ pub struct PluginReport {
 /// plugin can widen the other's reach.
 pub fn race_punchers(
     registry: &PluginRegistry,
+    params: &StrategyParams,
     env: &NetworkEnvironment,
     socket: &std::net::UdpSocket,
     peer_candidates: &[SocketAddr],
     session: nearlink_protocol::SessionId,
     budget: Duration,
 ) -> Option<SocketAddr> {
-    let punchers = registry.active_punchers();
+    let punchers = registry.select_punchers(env, params);
     if punchers.is_empty() || peer_candidates.is_empty() {
         return None;
     }
@@ -268,6 +362,7 @@ pub fn race_punchers(
 
     let (tx, rx) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
+    let punch_interval = params.punch_interval();
 
     for plugin in punchers {
         let tx = tx.clone();
@@ -281,6 +376,7 @@ pub fn race_punchers(
                 socket: &punch_socket,
                 peer_candidates: &candidates_as_protocol,
                 budget,
+                punch_interval,
                 session,
             };
             let outcome = plugin.punch(&ctx);
@@ -294,12 +390,28 @@ pub fn race_punchers(
     // needs to retire it.
     let deadline = std::time::Instant::now() + budget;
     let mut winner = None;
-    while let Ok((id, outcome, elapsed)) = rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-    {
+    loop {
+        let received = match winner {
+            // Once a path exists the attempt is over, but a verdict that is *already waiting* is
+            // still worth keeping: it costs nothing to take, and dropping it would bias the record
+            // towards the techniques that happen to be fast, since those are the ones whose verdicts
+            // are in the queue before the winner is decided.
+            Some(_) => rx.try_recv().ok(),
+            None => rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .ok(),
+        };
+        let Some((id, outcome, elapsed)) = received else {
+            if winner.is_some() {
+                break;
+            }
+            // Nothing more will arrive before the deadline: every sender is gone.
+            break;
+        };
         match outcome {
             PluginOutput::Produced(addr) => {
                 registry.record_success(&id);
+                registry.note(env, &id, Outcome::Success, Some(elapsed));
                 if winner.is_none() {
                     eprintln!("nearlink: {id} opened a path to {addr} in {elapsed:?}");
                     winner = Some(addr);
@@ -309,15 +421,12 @@ pub fn race_punchers(
                 eprintln!("nearlink: {id} declined after {elapsed:?}: {reason:?}");
                 if reason != FailureReason::Unsupported {
                     registry.record_failure(&id);
+                    registry.note(env, &id, Outcome::Failure, Some(elapsed));
                 }
             }
             PluginOutput::NotApplicable => {}
         }
-        if winner.is_some() {
-            break;
-        }
     }
-    let _ = env;
     winner
 }
 
@@ -384,6 +493,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         race_punchers(
             registry,
+            &StrategyParams::default(),
             &NetworkEnvironment::default(),
             &socket,
             &[addr],
@@ -511,5 +621,99 @@ mod tests {
         let merged = registry.collect_candidates(&NetworkEnvironment::default());
         assert_eq!(merged.len(), 2, "duplicates are dropped");
         assert_eq!(merged[0], "127.0.0.1:1".parse().unwrap(), "order is a hint, not re-sorted away");
+    }
+
+    /// A technique that says, before being asked to try, that this network is not for it.
+    struct RefusesThisNetwork;
+
+    impl PunchPlugin for RefusesThisNetwork {
+        fn id(&self) -> PluginId {
+            PluginId::new("ipv6-only", "2.0.0")
+        }
+        fn kind(&self) -> PluginKind {
+            PluginKind::Puncher
+        }
+        fn fingerprint(&self, _env: &NetworkEnvironment) -> PluginOutput<()> {
+            PluginOutput::NotApplicable
+        }
+        fn punch(&self, _ctx: &PunchContext<'_>) -> PluginOutput<SocketAddr> {
+            panic!("a technique that declined this environment must not be raced in it")
+        }
+    }
+
+    #[test]
+    fn a_technique_that_declines_this_network_is_not_raced_in_it() {
+        // The ABI's fingerprint is documented as the *normal* answer for most plugins most of the
+        // time. Until the registry acted on it, a technique written for one kind of network was
+        // raced on every kind — and collected the failures.
+        let registry =
+            registry_with(vec![Arc::new(RefusesThisNetwork), Arc::new(AlwaysWins("udp-punch"))]);
+        let raced = registry.select_punchers(&NetworkEnvironment::default(), &StrategyParams::default());
+        assert_eq!(raced.len(), 1, "only the technique that is willing is raced");
+
+        let outcome = race(&registry);
+        assert_eq!(outcome, Some("127.0.0.1:21118".parse().unwrap()));
+        let declined = registry
+            .snapshot()
+            .into_iter()
+            .find(|report| report.id.name == "ipv6-only")
+            .expect("it is still registered");
+        assert_eq!(declined.health.failures, 0, "declining a network is not failing at it");
+    }
+
+    #[test]
+    fn an_outcome_is_written_to_the_durable_record_keyed_by_environment() {
+        // The half of the loop that has to survive the process: "the second time on this machine".
+        let dir = std::env::temp_dir().join("nearlink-registry-record-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("records.json");
+
+        let registry = registry_with(vec![Arc::new(AlwaysWins("udp-punch"))]);
+        registry.attach_records(std::sync::Arc::new(std::sync::Mutex::new(RecordStore::at(&path))));
+        let env = NetworkEnvironment { isp: Some("some-isp".into()), ..Default::default() };
+        let addr: SocketAddr = "127.0.0.1:21118".parse().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        race_punchers(
+            &registry,
+            &StrategyParams::default(),
+            &env,
+            &socket,
+            &[addr],
+            nearlink_protocol::SessionId::random(),
+            Duration::from_millis(500),
+        );
+
+        let key = nearlink_strategy::environment_key(&env);
+        let id = PluginId::new("udp-punch", "1.0.0");
+        assert_eq!(registry.records().unwrap().health(&key, &id).unwrap().successes, 1);
+
+        let reloaded = RecordStore::load(&path);
+        assert_eq!(
+            reloaded.health(&key, &id).unwrap().successes,
+            1,
+            "and it is on disk, so the next process starts from what this one learned"
+        );
+    }
+
+    #[test]
+    fn the_retirement_threshold_is_the_deployments_choice_not_the_interfaces() {
+        // Twelve is a judgement about a network. An operator whose carrier flaps in the evening may
+        // legitimately want more patience, and that is a fact about their network, not about the ABI.
+        let registry = registry_with(vec![Arc::new(Broken)]);
+        let env = NetworkEnvironment::default();
+        for _ in 0..2 {
+            race(&registry);
+        }
+        let strict = StrategyParams { failures_before_disable: 2, ..StrategyParams::default() };
+        assert!(
+            registry.select_punchers(&env, &strict).is_empty(),
+            "under a two-failure rule it is already out"
+        );
+        let patient = StrategyParams::default();
+        assert_eq!(
+            registry.select_punchers(&env, &patient).len(),
+            1,
+            "and under the default rule it is still being tried"
+        );
     }
 }

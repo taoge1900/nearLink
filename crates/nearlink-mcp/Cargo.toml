@@ -13,5 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 nearlink-sdk = { path = "../nearlink-sdk" }
+# Read-only use: the diagnosis API reports what the strategy layer is tuned to and what it has
+# learned. It writes nothing — the action whitelist in `auth.rs` is unchanged, and that is the point.
+nearlink-strategy = { path = "../nearlink-strategy" }
 serde = { workspace = true }
 serde_json = { workspace = true }

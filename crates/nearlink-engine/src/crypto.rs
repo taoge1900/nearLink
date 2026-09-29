@@ -288,6 +288,18 @@ impl fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
+/// The SHA-256 of `bytes`, lowercase hex.
+///
+/// Exposed because content integrity is a question several layers ask — bundle verification, the
+/// knowledge pipeline's local copy, a caller comparing two artifacts — and each of them hand-rolling
+/// (or worse, importing) a hash would be the same crypto exception paid three times. `ring` is
+/// already carried for the keys; a digest adds no dependency, and hand-writing SHA-256 is exactly
+/// the wheel this project does *not* build (see the workspace doctrine: the "too hard to build"
+/// exception).
+pub fn content_digest(bytes: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -440,5 +452,29 @@ mod tests {
         let printed = format!("{id:?}");
         let secret_hex = hex(&id.to_pkcs8());
         assert!(!printed.contains(&secret_hex), "debug output leaked the private key");
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::content_digest;
+
+    #[test]
+    fn the_digest_matches_the_published_vectors() {
+        // Pinned against the standard vectors rather than against our own output: a hash that is
+        // wrong in a way that is consistent with itself would verify bundles nobody else can.
+        assert_eq!(
+            content_digest(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            content_digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn one_flipped_bit_changes_the_digest() {
+        assert_ne!(content_digest(b"{\"a\":1}"), content_digest(b"{\"a\":2}"));
     }
 }

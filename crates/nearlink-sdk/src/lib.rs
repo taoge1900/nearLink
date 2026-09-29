@@ -65,6 +65,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The strategy layer: what this machine has been tuned to, and the record of what worked.
+///
+/// Re-exported as a module rather than as individual names because the integration that embeds this
+/// SDK owns the files this layer reads and writes — attaching the record store, reading the journal
+/// to show a user what was changed, writing an adaptation — and it needs the vocabulary to do any
+/// of that. Unlike the engine, which is deliberately invisible here (see the note at the top of this
+/// file), the strategy layer is *meant* to be part of this API: it is the open side of the split.
+pub use nearlink_strategy as strategy;
+
+/// The introduction service as a mountable capability: no service, LAN-only operation.
+pub mod signalling_service;
+
+/// Bundles: an adaptation and a composition, carried as one self-verifying file.
+pub mod bundle;
+
+/// Code plugins: the trust gate, with the signature scheme deliberately unset (fail closed).
+pub mod plugin_loader;
+
+/// What a machine learned, in the only shape the privacy inventory allows it to leave in.
+pub mod knowledge;
+pub use signalling_service::{Signalling, SignallingPlugin, SIGNALLING};
+
 /// A peer identity: the 9-digit decimal ID the signalling service assigns.
 ///
 /// Kept as a newtype rather than a bare `String` so that "which string is a peer ID" is not a
@@ -93,33 +115,357 @@ impl fmt::Display for PeerId {
     }
 }
 
-/// The process-wide plugin registry, populated with the built-in techniques on first use.
+/// The program's composition: one context, and the plugins a composition file asked for.
 ///
-/// Process-wide rather than per-connection because **a plugin's health is cumulative**: "retire a
-/// technique after repeated failure" only means anything if the failures of one connection attempt
-/// are visible to the next. A per-connection registry would reset the record every time, so no
-/// plugin would ever be retired and the adaptive half of the architecture would be inert while
-/// appearing to work.
+/// Built once, because a context is a program's identity rather than a value: services registered
+/// into it are what other parts of the process depend on, and building a second one would give two
+/// answers to "what is this build made of".
+pub struct Runtime {
+    context: nearlink_context::Context,
+    /// Kept alive on purpose: unmounting happens by disposing one of these, and a dropped handle
+    /// would leave the composition intact while looking like it had been cleaned up.
+    mounted: Vec<nearlink_context::Mounted>,
+    composition: CompositionReport,
+    /// When the composition file last changed, as seen at compose time. The cheap heartbeat of
+    /// the hot reload: one `stat` per `runtime()` call against this.
+    composition_mtime: Option<std::time::SystemTime>,
+}
+
+/// What the composition asked for, and what happened to it.
 ///
-/// Exposed so an operator can disable a technique by hand — the automatic retirement is a
-/// heuristic, and a heuristic without an override is a trap.
-pub fn plugin_registry() -> Arc<nearlink_engine::PluginRegistry> {
-    use std::sync::OnceLock;
-    static REGISTRY: OnceLock<Arc<nearlink_engine::PluginRegistry>> = OnceLock::new();
-    REGISTRY
-        .get_or_init(|| {
-            let registry = nearlink_engine::PluginRegistry::new();
-            for plugin in nearlink_engine::builtin_plugins() {
-                registry.register(plugin);
+/// Reported rather than logged and forgotten: a composition is a file somebody wrote expecting it to
+/// matter, and "your file was ignored, here is why" has to reach whoever can fix it.
+#[derive(Debug, Clone)]
+pub struct CompositionReport {
+    /// Whether this machine runs the built-in composition, because no file said otherwise.
+    pub builtin: bool,
+    /// The plugin names that were mounted.
+    pub mounted: Vec<String>,
+    /// The names that were not, and why.
+    pub refusals: Vec<(
+        String,
+        String,
+    )>,
+    /// Set when a composition file exists but could not be used.
+    pub problem: Option<String>,
+}
+
+impl CompositionReport {
+    /// Whether anything about the composition needs explaining.
+    pub fn has_diagnostics(&self) -> bool {
+        !self.refusals.is_empty() || self.problem.is_some()
+    }
+}
+
+impl Runtime {
+    /// The context everything contributes to.
+    pub fn context(&self) -> &nearlink_context::Context {
+        &self.context
+    }
+
+    /// Re-reads the composition file and turns the difference into mounts and unmounts.
+    ///
+    /// Unchanged names keep their plugins — state, records and failures survive a rewrite of the
+    /// file, which a rebuild-everything approach would throw away on every edit. The change is
+    /// journaled with the previous mount list, so "what was this machine made of before someone
+    /// edited it" has an answer that is data.
+    fn recompose(&self) -> Arc<Runtime> {
+        let dir = nearlink_strategy::strategy_dir();
+        let (composition, problem) = nearlink_strategy::load_composition(&dir);
+
+        let previous: Vec<String> = self.mounted.iter().map(|m| m.name()).collect();
+        let wanted: Vec<String> = match &composition.mount {
+            None => nearlink_engine::catalogue_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Some(names) => names.clone(),
+        };
+
+        // Unmount what left, keep what stayed, mount what joined — in that order, so a plugin
+        // that depended on a removed one deactivates through the kernel rather than through an
+        // ordering accident.
+        let mut mounted: Vec<nearlink_context::Mounted> = Vec::new();
+        for handle in &self.mounted {
+            if wanted.iter().any(|name| name == &handle.name()) {
+                mounted.push(handle.share());
+            } else {
+                eprintln!("nearlink: composition removed `{}`; unmounting", handle.name());
+                handle.dispose();
             }
-            Arc::new(registry)
+        }
+        for name in &wanted {
+            if !mounted.iter().any(|handle| &handle.name() == name) {
+                let (plugins, _) = nearlink_engine::build_plugins(&[name.clone()]);
+                if let Some(plugin) = plugins.into_iter().next() {
+                    eprintln!("nearlink: composition added `{name}`; mounting");
+                    mounted.push(self.context.mount(plugin));
+                }
+            }
+        }
+
+        // The record: the previous list is the inverse of this change.
+        let current: Vec<String> = mounted.iter().map(|m| m.name()).collect();
+        if current != previous {
+            let mut journal = nearlink_strategy::Journal::load_default();
+            if let Err(e) = journal.note_composition(
+                previous.clone(),
+                current.clone(),
+                "composition-file",
+                &nearlink_strategy::now_iso8601(),
+            ) {
+                eprintln!("nearlink: the composition change could not be journaled: {e}");
+            }
+        }
+
+        let report = CompositionReport {
+            builtin: composition.is_builtin() || problem.is_some(),
+            mounted: current,
+            refusals: Vec::new(),
+            problem: problem.map(|p| p.to_string()),
+        };
+        Arc::new(Runtime {
+            context: self.context.clone(),
+            mounted,
+            composition: report,
+            composition_mtime: composition_file_mtime(),
         })
-        .clone()
+    }
+
+    /// The technique registry, if the composition mounted one.
+    ///
+    /// `None` is a real answer: a composition that mounts no registry has nothing to try with, and
+    /// the connection paths say so rather than substituting a registry the composition did not ask
+    /// for. That is the difference between a composition that means something and a suggestion.
+    pub fn registry(&self) -> Option<Arc<nearlink_engine::PluginRegistry>> {
+        self.context.get(nearlink_engine::TECHNIQUES)
+    }
+
+    /// What this machine is made of.
+    pub fn composition(&self) -> &CompositionReport {
+        &self.composition
+    }
+
+    /// Everything the context can be asked about: what is waiting, what failed, what was replaced.
+    pub fn diagnostics(&self) -> Vec<nearlink_context::Diagnostic> {
+        let mut all = self.context.pending();
+        all.extend(self.context.diagnostics());
+        all
+    }
+}
+
+/// The program's runtime, composed on first use from the composition file — and **re-composed
+/// when that file changes**, without a restart.
+///
+/// Replaces what used to be a process-wide registry populated by a hard-coded list. The difference
+/// is not cosmetic: the set of capabilities is now a file, each capability is a plugin that can be
+/// mounted and unmounted, and a plugin that cannot run here says why instead of being silently
+/// absent.
+///
+/// ## Hot, by checking rather than by watching
+///
+/// Each call stats the composition file's modification time (a metadata read, no watcher thread,
+/// no file-notification dependency) and re-composes when it moved. The cadence of `runtime()`
+/// calls is the cadence of connection attempts, which is exactly when a new composition should
+/// take effect: an adaptation is written to be tried on the *next* attempt, not mid-attempt. A
+/// watcher would add a thread, a dependency, and a class of races to buy nothing this cadence
+/// does not already give.
+///
+/// The re-composition is a **diff, not a rebuild**: names that left the file are unmounted (their
+/// contributions unwinding — an in-flight attempt keeps its `Arc` clones and finishes; the next
+/// attempt sees the new set), names that joined are mounted, and everything unchanged keeps its
+/// state and its record. Each change is journaled with the previous mount list as the inverse.
+pub fn runtime() -> Arc<Runtime> {
+    static RUNTIME: std::sync::Mutex<Option<Arc<Runtime>>> = std::sync::Mutex::new(None);
+    let mut guard = RUNTIME.lock().unwrap();
+    match guard.as_ref() {
+        Some(existing) => {
+            let changed = existing.composition_mtime.map_or(false, |seen| {
+                composition_file_mtime().is_some_and(|now| now != seen)
+            });
+            if changed {
+                let reloaded = existing.recompose();
+                *guard = Some(Arc::clone(&reloaded));
+                reloaded
+            } else {
+                Arc::clone(existing)
+            }
+        }
+        None => {
+            let fresh = Arc::new(compose());
+            *guard = Some(Arc::clone(&fresh));
+            fresh
+        }
+    }
+}
+
+/// The composition file's modification time, if the file is there to have one.
+fn composition_file_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(nearlink_strategy::composition_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
+}
+
+/// Composes the program: read the composition file, build the plugins, mount them.
+fn compose() -> Runtime {
+    let context = nearlink_context::Context::new();
+    let dir = nearlink_strategy::strategy_dir();
+    let (composition, problem) = nearlink_strategy::load_composition(&dir);
+
+    let (plugins, refusals, names) = match &composition.mount {
+        // No file, or a file that could not be used: the built-in composition. The second case is
+        // also a fault, and is reported below — "we are running the defaults" and "your file was not
+        // used" are both true and both worth saying.
+        None => (
+            nearlink_engine::default_plugins(),
+            Vec::new(),
+            nearlink_engine::catalogue_names()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        Some(requested) => {
+            let (plugins, refusals) = nearlink_engine::build_plugins(requested);
+            let names: Vec<String> = plugins
+                .iter()
+                .map(|plugin| nearlink_context::Plugin::name(plugin.as_ref()).to_string())
+                .collect();
+            (plugins, refusals, names)
+        }
+    };
+
+    let mut mounted = Vec::new();
+    // The SDK's own service providers join the catalogue's plugins: the introduction service lives
+    // here because it needs `nearlink-signaling`, which the engine deliberately does not depend on.
+    mounted.push(context.mount(Box::new(SignallingPlugin)));
+    for plugin in plugins {
+        mounted.push(context.mount(plugin));
+    }
+
+    let refusals: Vec<(String, String)> =
+        refusals.into_iter().map(|refusal| (refusal_name(&refusal), refusal.to_string())).collect();
+
+    let report = CompositionReport {
+        builtin: composition.is_builtin() || problem.is_some(),
+        mounted: names,
+        refusals,
+        problem: problem.map(|problem| problem.to_string()),
+    };
+
+    if report.has_diagnostics() {
+        eprintln!(
+            "nearlink: composition — {} mounted, {} refused{}",
+            report.mounted.len(),
+            report.refusals.len(),
+            match &report.problem {
+                Some(problem) => format!("; the composition file was not used: {problem}"),
+                None => String::new(),
+            }
+        );
+        for (name, reason) in &report.refusals {
+            eprintln!("nearlink: composition refused `{name}`: {reason}");
+        }
+    }
+    if report.mounted.is_empty() {
+        // Said loudly at startup rather than discovered as "the connection never opens": a build
+        // with nothing mounted is a legitimate composition and a certain outage.
+        eprintln!("nearlink: composition mounts nothing — no technique can be tried");
+    }
+
+    Runtime {
+        context,
+        mounted,
+        composition: report,
+        composition_mtime: composition_file_mtime(),
+    }
+}
+
+fn refusal_name(refusal: &nearlink_engine::CompositionRefusal) -> String {
+    match refusal {
+        nearlink_engine::CompositionRefusal::Unknown { name, .. } => name.clone(),
+        nearlink_engine::CompositionRefusal::Reserved { name, .. } => name.clone(),
+    }
+}
+
+/// The technique registry of the running composition, if it has one.
+pub fn plugin_registry() -> Option<Arc<nearlink_engine::PluginRegistry>> {
+    runtime().registry()
 }
 
 /// Internal alias used by the connection paths.
-fn default_registry() -> Arc<nearlink_engine::PluginRegistry> {
+fn default_registry() -> Option<Arc<nearlink_engine::PluginRegistry>> {
     plugin_registry()
+}
+
+// `attach_strategy_records` used to live here: the integration called it to hand the SDK a store to
+// write outcomes into. It is gone because the store is a *service* now — the `records` plugin
+// provides it and attaches it to the technique registry — and two ways to install it would be two
+// answers to "is this machine recording outcomes". A composition that omits `records` keeps only the
+// in-process score, and says so by not providing the service.
+
+/// What this machine looks like to the strategies.
+///
+/// One function because both the connection path and the advertisement path need the same view: a
+/// candidate that is advertised but not punched at (or the reverse) is a machine telling the peer to
+/// reach it somewhere it is not listening. The environment itself is built by the strategy layer, so
+/// that a read-only report and this path cannot resolve adaptations against different machines.
+fn local_environment() -> nearlink_strategy::NetworkEnvironment {
+    // `false` for IPv6 usability is not a placeholder: it means "nothing has proven this address
+    // passes traffic", which is the truth here and the reason an IPv6-only technique declines
+    // instead of failing and accumulating a record. See `nearlink_strategy::environment`.
+    nearlink_strategy::environment(nearlink_engine::outbound_candidates(), false, None)
+}
+
+/// The strategy this machine runs under: the defaults, plus whatever the adaptation layers say about
+/// this environment.
+///
+/// Read per attempt rather than cached, because that is what makes an adaptation take effect without
+/// a restart — the file is the interface, and a cached copy would quietly become a second one.
+fn local_strategy(env: &nearlink_engine::NetworkEnvironment) -> nearlink_strategy::Strategy {
+    nearlink_strategy::load_strategy(
+        nearlink_strategy::StrategyParams::default(),
+        &nearlink_strategy::layers_dir(),
+        env,
+        &nearlink_strategy::now_iso8601(),
+    )
+}
+
+/// This machine's parameters, resolved against its adaptation layers — for callers (the signalling
+/// service) that need one number without the whole strategy object.
+pub(crate) fn local_strategy_params() -> nearlink_strategy::StrategyParams {
+    local_strategy(&local_environment()).params
+}
+
+/// The addresses this machine advertises, as the plugins see it.
+///
+/// The candidate-source seam, wired: the built-in route probe contributes this machine's routable
+/// addresses, and a plugin that discovers a mapping — UPnP, NAT-PMP, PCP, a STUN-reflexive address —
+/// contributes more. Going through the registry is the entire reason for a candidate-source plugin
+/// to exist: without it, such a plugin could not make this machine reachable no matter how well it
+/// worked, and `RouteProbePlugin`'s comment about being "the seam where UPnP mappings arrive" would
+/// be a description of nothing.
+///
+/// The fallback is not a special case for the built-in: the routing lookup is the floor. Whatever
+/// plugins contribute is placed on top of it, and when they contribute nothing — because a build has
+/// none, or because the ones it has had nothing to say for this environment — the floor is still
+/// advertised, since advertising nothing makes the machine unreachable and no plugin failure is a
+/// good reason for that.
+fn advertised_candidates(
+    env: &nearlink_engine::NetworkEnvironment,
+    local_port: u16,
+) -> Vec<SocketAddr> {
+    let from_plugins = match plugin_registry() {
+        Some(registry) => registry.collect_candidates(env),
+        // No registry mounted: the routing lookup is all there is, which is what this path did
+        // before candidate sources were plugins at all.
+        None => Vec::new(),
+    };
+    let chosen = if from_plugins.is_empty() {
+        nearlink_engine::outbound_candidates()
+    } else {
+        from_plugins
+    };
+    nearlink_engine::with_port(&chosen, local_port)
 }
 
 /// A device's long-term identity.
@@ -393,6 +739,12 @@ pub enum Error {
     IdentityMismatch,
     /// A stored identity could not be read.
     Identity(nearlink_engine::CryptoError),
+    /// This build's composition does not provide something the call needs.
+    ///
+    /// Distinct from every other variant on purpose: "the network refused" and "this build was
+    /// composed without the capability you are asking for" call for completely different next steps,
+    /// and a caller that could not tell them apart would go looking at the network.
+    Composition(String),
 }
 
 impl fmt::Display for Error {
@@ -409,6 +761,7 @@ impl fmt::Display for Error {
                 f.write_str("the peer's identity is not the one the signalling service named")
             }
             Self::Identity(e) => write!(f, "identity error: {e}"),
+            Self::Composition(detail) => write!(f, "{detail}"),
         }
     }
 }
@@ -765,42 +1118,29 @@ impl Connection {
         identity: &Identity,
         local_port: u16,
     ) -> Result<(Vec<SocketAddr>, [u8; 32]), Error> {
-        let my_candidates =
-            nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
-        let registration = nearlink_signaling::Registration {
-            peer_id: local_id.to_owned(),
-            identity: identity.public_key().to_vec(),
-            candidates: my_candidates,
-        };
-        let mut client = nearlink_signaling::Client::connect(server)
-            .map_err(|e| Error::Signaling(e.to_string()))?;
-        client
-            .register(&registration)
-            .map_err(|e| Error::Signaling(e.to_string()))?;
+        // The introduction service is a capability, not a call: a composition that mounts none
+        // leaves this question unanswerable, and saying so beats falling back to a lookup the
+        // composition did not ask for.
+        let service = runtime().context().get(SIGNALLING).ok_or_else(|| {
+            Error::Composition(
+                "this build's composition mounts no signalling service, so a peer cannot be found                  by id; connect() with explicit addresses still works"
+                    .to_string(),
+            )
+        })?;
 
-        let their = match client
-            .lookup(peer_id)
-            .map_err(|e| Error::Signaling(e.to_string()))?
-        {
-            nearlink_signaling::Response::Peer { registration } => registration,
-            nearlink_signaling::Response::NotFound => return Err(Error::PeerOffline),
-            nearlink_signaling::Response::Error { message } => return Err(Error::Signaling(message)),
-            other => {
-                return Err(Error::Signaling(format!("unexpected response: {other:?}")));
-            }
+        let registration = signalling_service::Registration {
+            local_id: local_id.to_owned(),
+            public_key: identity.public_key().to_vec(),
+            candidates: advertised_candidates(&local_environment(), local_port),
         };
-
-        if their.candidates.is_empty() {
-            // The peer published nothing to punch toward. Refusing now beats spending the whole
-            // budget discovering it.
-            return Err(Error::NoCandidates);
-        }
-        let expected: [u8; 32] = their
-            .identity
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Signaling("the service returned a malformed identity".into()))?;
-        Ok((their.candidates, expected))
+        let peer = service
+            .resolve(server, registration, peer_id)
+            .map_err(|e| match e {
+                signalling_service::ResolveError::Service(detail) => Error::Signaling(detail),
+                signalling_service::ResolveError::PeerOffline => Error::PeerOffline,
+                signalling_service::ResolveError::NoCandidates => Error::NoCandidates,
+            })?;
+        Ok((peer.candidates, peer.expected_identity))
     }
 
     /// Whether a link that has stopped moving should be treated as dead.
@@ -856,14 +1196,19 @@ impl Connection {
     /// the link. An application that does not read (a one-way push, in the extreme) would otherwise
     /// leave the link unserviced, with no record of arrivals at all.
     fn service_if_idle(link: &Arc<Mutex<nearlink_engine::Link>>, last_app_read_ms: &Arc<AtomicU64>) {
-        let read_recently =
-            Self::now_ms().saturating_sub(last_app_read_ms.load(Ordering::Relaxed))
-                < 2 * SERVICE_SLICE.as_millis() as u64;
+        // The slice comes from this machine's parameters: it trades how promptly a quiet link is
+        // serviced against how much of the link's lock the supervisor takes. `SERVICE_SLICE`
+        // remains the default; the adaptation layer can tune it per deployment.
+        let slice = local_strategy(&local_environment())
+            .params
+            .service_slice();
+        let read_recently = Self::now_ms().saturating_sub(last_app_read_ms.load(Ordering::Relaxed))
+            < 2 * slice.as_millis() as u64;
         if read_recently {
-            std::thread::sleep(SERVICE_SLICE);
+            std::thread::sleep(slice);
             return;
         }
-        let _ = link.lock().unwrap().pump(SERVICE_SLICE);
+        let _ = link.lock().unwrap().pump(slice);
     }
 
     /// Whether nothing has arrived for longer than `dead_after`.
@@ -899,7 +1244,16 @@ impl Connection {
         let policy = options.reconnect;
 
         std::thread::spawn(move || {
-            let registry = default_registry();
+            let Some(registry) = default_registry() else {
+                // A composition with no registry has nothing to try with. Reported as what it is —
+                // a composition that mounts nothing — rather than as a network failure.
+                *last_error.lock().unwrap() = Some(
+                    "this build's composition mounts no technique registry, so nothing can be tried"
+                        .into(),
+                );
+                Self::publish_state(&state, &observer, LinkState::Disconnected);
+                return;
+            };
             let mut attempts_left = policy.attempts;
             let mut wait = policy.backoff;
 
@@ -1139,18 +1493,37 @@ impl Connection {
         budget: Duration,
         expected_identity: Option<[u8; 32]>,
     ) -> Result<nearlink_engine::Link, String> {
-        let env = nearlink_engine::NetworkEnvironment {
-            local_addresses: nearlink_engine::outbound_candidates(),
-            ipv6_usable: false,
-            isp: None,
-        };
+        let env = local_environment();
+
+        // What this machine has been tuned to, for this network. Read here rather than at startup
+        // so that an adaptation written while the product is running applies to the next attempt.
+        let strategy = local_strategy(&env);
+        if strategy.has_diagnostics() {
+            eprintln!(
+                "nearlink: the strategy layer refused {} adaptation(s) and could not read {} layer file(s) — see the diagnosis API",
+                strategy.refusals.len(),
+                strategy.problems.len()
+            );
+        }
 
         // Finding a path is entirely the plugins' business: the registry runs every active puncher
-        // concurrently on one shared socket, and the first to open a NAT mapping wins.
+        // concurrently on one shared socket, and the first to open a NAT mapping wins. Which
+        // punchers are active is now a question about this network as well: a technique that
+        // declines the environment is not raced in it.
+        // The deployment's budget is a ceiling on the caller's: a caller may always be more
+        // impatient than the machine's parameters, never more patient — otherwise an adaptation
+        // lowering the budget would change nothing for callers that pass their own.
+        let budget = budget.min(strategy.params.connect_budget());
         let session = nearlink_engine::SessionId::random();
-        let Some(opened) =
-            nearlink_engine::race_punchers(registry, &env, &socket, candidates, session, budget)
-        else {
+        let Some(opened) = nearlink_engine::race_punchers(
+            registry,
+            &strategy.params,
+            &env,
+            &socket,
+            candidates,
+            session,
+            budget,
+        ) else {
             return Err(
                 "no plugin opened a path within the budget (see the plugin registry's health report for which techniques were tried)"
                     .into(),
@@ -1198,7 +1571,15 @@ impl Connection {
         let worker_done = initial_done.clone();
         let budget = options.direct_timeout;
 
-        let registry = default_registry();
+        let Some(registry) = default_registry() else {
+            // Reported as what it is — a composition that mounts nothing — rather than as a network
+            // failure, because "no technique was tried" and "every technique failed" call for
+            // completely different next steps.
+            return Err(Error::Composition(
+                "this build's composition mounts no technique registry, so nothing can be tried"
+                    .to_string(),
+            ));
+        };
 
         std::thread::spawn(move || {
             match Self::establish(
@@ -1280,8 +1661,7 @@ impl Connection {
         identity: &Identity,
         local_port: u16,
     ) -> Result<(), Error> {
-        let candidates =
-            nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
+        let candidates = advertised_candidates(&local_environment(), local_port);
         Self::publish_candidates(peer_id, signaling_server, identity, candidates)
     }
 
@@ -1466,8 +1846,7 @@ impl Connection {
                 // gone and the registration is refreshed every round. One registration per round is
                 // cheap next to being unfindable, and it doubles as liveness for the service.
                 if let Some(server) = signaling {
-                    let current =
-                        nearlink_engine::with_port(&nearlink_engine::outbound_candidates(), local_port);
+                    let current = advertised_candidates(&local_environment(), local_port);
                     let _ = Self::publish_candidates(&peer_id, server, &identity, current);
                 }
 
@@ -1767,8 +2146,29 @@ impl fmt::Debug for Connection {
 mod tests {
     use super::*;
 
+
+/// Keeps this test out of the product's state directory.
+///
+/// Since the composition mounts a record store by default, anything that connects writes outcomes —
+/// and a test that writes them where the product reads them creates **false evidence about a real
+/// network**: the next diagnosis would report that `udp-punch` works on this carrier, on the
+/// strength of a loopback punch between two threads. Test state goes to a scratch directory, and the
+/// override is the same one an operator may use.
+    fn isolate_product_state() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::env::set_var(
+            "NEARLINK_DATA_DIR",
+            std::env::temp_dir().join("nearlink-sdk-test-state"),
+        );
+    });
+}
+
+
     #[test]
     fn connecting_without_candidates_is_refused_immediately() {
+        isolate_product_state();
         // No signalling, no addresses: the engine has nowhere to punch. Refusing up front beats
         // spending the whole budget discovering it.
         let result = Connection::connect("123", &[], ConnectOptions::default());
@@ -1777,6 +2177,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_peer_ends_disconnected_rather_than_hanging() {
+        isolate_product_state();
         // The property that matters for a UI: a failed attempt terminates.
         let candidates: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap()];
         let options = ConnectOptions {
@@ -1799,6 +2200,7 @@ mod tests {
 
     #[test]
     fn sending_before_a_link_exists_reports_not_connected() {
+        isolate_product_state();
         let candidates: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap()];
         let conn = Connection::connect("123", &candidates, ConnectOptions::default()).unwrap();
         assert!(matches!(conn.send(b"x"), Err(Error::NotConnected)));

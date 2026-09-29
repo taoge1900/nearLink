@@ -77,6 +77,10 @@ impl Exchange for FileExchange {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A demo writes no product state: outcomes recorded here would later be read back as evidence
+    // about a network that was never involved. The same override an operator may use.
+    std::env::set_var("NEARLINK_DATA_DIR", std::env::temp_dir().join("nearlink-demo-state"));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
         eprintln!("usage: engine_punch <local_bind> <my_file> <peer_file> <budget_secs>");

@@ -55,6 +55,8 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             respond_json(&mut stream, 200, &d)
         }
         ("POST", "/api/v1/actions") => handle_action(&mut stream, &req.body),
+        ("POST", "/api/v1/strategy") => handle_strategy_write(&mut stream, &req.body),
+        ("POST", "/api/v1/strategy/rollback") => handle_strategy_rollback(&mut stream, &req.body),
         ("GET", "/agent-manifest.txt") => {
             respond(&mut stream, 200, "text/plain; charset=utf-8", crate::manifest::AGENT_MANIFEST)
         }
@@ -65,6 +67,73 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
             "nearlink-mcp: local diagnosis API. See /agent-manifest.txt\n",
         ),
         _ => respond(&mut stream, 404, "text/plain", "not found"),
+    }
+}
+
+/// The "living program" write surface: one adaptation rule, validated, merged into the local
+/// agent's layer, and journalled with the params it replaced as the inverse.
+///
+/// Loopback-only by the server's bind, and it changes **this product's own configuration file**
+/// — the same permission class as the local user editing it with a text editor, which is the
+/// boundary the trust model draws: what the user can do, the local agent can do; what the user
+/// cannot (the upload set, the authorization list, the sandbox), nothing here reaches.
+fn handle_strategy_write(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let rule: nearlink_sdk::strategy::AdaptationRule = match serde_json::from_str(body) {
+        Ok(rule) => rule,
+        Err(e) => {
+            return respond(
+                stream,
+                400,
+                "text/plain",
+                &format!(
+                    "not a valid adaptation rule: {e}. A rule names id/when/params/why/source;                      params must be ones this build reads (see GET /api/v1/diagnosis strategy.wired)"
+                ),
+            );
+        }
+    };
+
+    let root = nearlink_sdk::strategy::strategy_dir();
+    // The "before" for the record is what this machine currently resolves to — the change entry
+    // then describes the move the caller actually caused, not a move against the defaults.
+    let now = nearlink_sdk::strategy::now_iso8601();
+    let env = nearlink_sdk::strategy::environment(Vec::new(), false, None);
+    let before = nearlink_sdk::strategy::load_strategy(
+        nearlink_sdk::strategy::StrategyParams::default(),
+        &root.join(nearlink_sdk::strategy::LAYERS_DIR_NAME),
+        &env,
+        &now,
+    )
+    .params;
+
+    match nearlink_sdk::strategy::write_adaptation(&root, rule, &before, "agent:api", &now) {
+        Ok(written) => respond_json(stream, 200, &written),
+        Err(e) => respond(stream, 409, "text/plain", &e.to_string()),
+    }
+}
+
+/// Undo: the last adaptation write (or one by id), or — with `{"composition": true}` — the last
+/// composition change, by writing the previous mount list back.
+fn handle_strategy_rollback(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return respond(stream, 400, "text/plain", &format!("invalid JSON body: {e}")),
+    };
+    let root = nearlink_sdk::strategy::strategy_dir();
+    let now = nearlink_sdk::strategy::now_iso8601();
+
+    let result = if parsed.get("composition").and_then(|v| v.as_bool()).unwrap_or(false) {
+        nearlink_sdk::strategy::rollback_composition(&root, "agent:api", &now).map(|e| e)
+    } else {
+        let id = parsed.get("id").and_then(|v| v.as_str()).map(str::to_string);
+        nearlink_sdk::strategy::rollback_adaptation(&root, id, "agent:api", &now).map(|e| e)
+    };
+
+    match result {
+        Ok(Some(entry)) => respond_json(stream, 200, &entry),
+        // Nothing to undo is a 200 with a said-so body rather than an error: "already at the
+        // oldest state" is an answer, not a failure.
+        Ok(None) => respond(stream, 200, "text/plain", "nothing to roll back"),
+        Err(e) => respond(stream, 409, "text/plain", &e.to_string()),
     }
 }
 

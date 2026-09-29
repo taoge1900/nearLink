@@ -34,6 +34,10 @@ use std::time::{Duration, Instant};
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A demo writes no product state: outcomes recorded here would later be read back as evidence
+    // about a network that was never involved. The same override an operator may use.
+    std::env::set_var("NEARLINK_DATA_DIR", std::env::temp_dir().join("nearlink-demo-state"));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!("usage: duo_punch <local_port> <peer_addr> <initiator|responder>");

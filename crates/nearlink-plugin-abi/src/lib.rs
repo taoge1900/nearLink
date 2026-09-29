@@ -246,6 +246,14 @@ pub struct PunchContext<'a> {
     pub peer_candidates: &'a [Candidate],
     /// How long this attempt may take.
     pub budget: Duration,
+    /// How often to repeat the probe inside this attempt.
+    ///
+    /// In the context rather than read from [`PUNCH_INTERVAL_MS`], because the cadence is the first
+    /// thing a network turns out to disagree about: a middlebox that rate-limits bursts wants a
+    /// slower cadence, a carrier that drops the first packet of a burst wants a tighter one, and a
+    /// technique that could only be tuned by rebuilding the binary cannot be tuned at all. The
+    /// constant remains as the default the context is built with.
+    pub punch_interval: Duration,
     /// The session being attempted.
     ///
     /// Given to plugins because a punch probe must identify which attempt it belongs to — a stale
@@ -308,6 +316,11 @@ pub trait PunchPlugin: Send + Sync {
 /// sweep of several candidates fits inside the connection budget, slow enough not to look like a
 /// flood to a middlebox. Exposed in the ABI rather than left to each plugin, so that two punchers
 /// racing the same peer do not interfere with each other's timing.
+///
+/// This is the **default**. What a plugin actually uses is [`PunchContext::punch_interval`], which
+/// the registry fills in from the deployment's strategy parameters — otherwise the cadence could
+/// only be changed by rebuilding, which for the number a network most often disagrees about is the
+/// same as not being changeable.
 pub const PUNCH_INTERVAL_MS: u64 = 150;
 
 /// A plugin's track record.

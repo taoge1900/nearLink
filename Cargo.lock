@@ -189,15 +189,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nearlink-context"
+version = "0.1.0"
+
+[[package]]
 name = "nearlink-engine"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "curve25519-dalek",
+ "nearlink-context",
  "nearlink-plugin-abi",
  "nearlink-protocol",
+ "nearlink-strategy",
  "rand",
  "ring",
+ "serde_json",
+ "socket2",
 ]
 
 [[package]]
@@ -205,6 +213,7 @@ name = "nearlink-mcp"
 version = "0.1.0"
 dependencies = [
  "nearlink-sdk",
+ "nearlink-strategy",
  "serde",
  "serde_json",
 ]
@@ -227,8 +236,10 @@ dependencies = [
 name = "nearlink-sdk"
 version = "0.1.0"
 dependencies = [
+ "nearlink-context",
  "nearlink-engine",
  "nearlink-signaling",
+ "nearlink-strategy",
  "serde",
  "serde_json",
 ]
@@ -237,6 +248,15 @@ dependencies = [
 name = "nearlink-signaling"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nearlink-strategy"
+version = "0.1.0"
+dependencies = [
+ "nearlink-plugin-abi",
  "serde",
  "serde_json",
 ]
@@ -393,6 +413,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
 
 [[package]]
 name = "subtle"

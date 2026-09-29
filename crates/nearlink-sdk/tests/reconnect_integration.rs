@@ -21,7 +21,26 @@ const PEER_ID: &str = "rd-peer";
 const CALLER_ID: &str = "rd-caller";
 const PEER_PORT: u16 = 21321;
 
+/// Keeps this test out of the product's state directory.
+///
+/// Since the composition mounts a record store by default, anything that connects writes outcomes —
+/// and a test that writes them where the product reads them creates **false evidence about a real
+/// network**: the next diagnosis would report that `udp-punch` works on this carrier, on the
+/// strength of a loopback punch between two threads. Test state goes to a scratch directory, and the
+/// override is the same one an operator may use.
+fn isolate_product_state() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        std::env::set_var(
+            "NEARLINK_DATA_DIR",
+            std::env::temp_dir().join("nearlink-sdk-test-state"),
+        );
+    });
+}
+
 fn spawn_signaling() -> SocketAddr {
+    isolate_product_state();
     let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
     let addr = probe.local_addr().expect("addr");
     drop(probe);

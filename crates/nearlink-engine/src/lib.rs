@@ -49,21 +49,50 @@ pub mod builtin;
 pub mod candidates;
 pub mod crypto;
 pub mod link;
+pub mod plugins;
 pub mod punch;
 pub mod registry;
 pub mod stun;
 
-pub use builtin::{builtin_plugins, RouteProbePlugin, UdpPunchPlugin};
+pub use builtin::{RouteProbePlugin, UdpPunchPlugin};
 pub use nearlink_plugin_abi::{NetworkEnvironment, PluginId, PluginKind};
 pub use nearlink_protocol::{Message, SessionId};
 pub use punch::{EndpointSet, Exchange, ExchangeError, PunchAttempt, PunchError, Punched};
 pub use stun::{Mapping, StunBinding, StunError, DEFAULT_STUN_SERVERS};
 pub use candidates::{outbound_candidates, with_port};
+pub use plugins::{
+    build as build_plugins, catalogue_names, default_plugins, Refusal as CompositionRefusal,
+    Technique, TechniquePlugin, RECORDS, RECORDS_PLUGIN, TECHNIQUES, TECHNIQUES_PLUGIN,
+};
 pub use registry::{race_punchers, PluginRegistry, PluginReport};
-pub use crypto::{CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};
+pub use crypto::{content_digest, CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};
 pub use link::{
     order_candidates, Link, LinkError, LinkMetrics, LinkState, PUNCH_INTERVAL,
 };
+
+/// The engine-wide default parameters, resolved against this machine's adaptation layers.
+///
+/// A small bridge with a narrow job: engine internals that cannot be handed a
+/// [`nearlink_strategy::StrategyParams`] by their caller (the parameterless `prepare`, mostly used
+/// by examples and tests) still get this machine's tuned numbers instead of the compiled-in
+/// defaults. Resolution is the strategy layer's; the engine only asks.
+pub fn params_for_engine() -> nearlink_strategy::StrategyParams {
+    use std::sync::OnceLock;
+    static PARAMS: OnceLock<nearlink_strategy::StrategyParams> = OnceLock::new();
+    *PARAMS.get_or_init(|| {
+        // No environment here to resolve against — the engine's view is the tuned defaults. The
+        // per-attempt resolution (connection paths) carries the environment match; this is the
+        // fallback for callers that never said.
+        let base = nearlink_strategy::StrategyParams::default();
+        match nearlink_strategy::load_layers(&nearlink_strategy::layers_dir()) {
+            loaded => {
+                let now = nearlink_strategy::now_iso8601();
+                let env = nearlink_strategy::environment(Vec::new(), false, None);
+                nearlink_strategy::resolve(&base, &loaded.layers, &env, &now).params
+            }
+        }
+    })
+}
 
 /// The engine's own connection budget.
 ///

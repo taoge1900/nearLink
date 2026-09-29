@@ -1,0 +1,25 @@
+[package]
+name = "nearlink-strategy"
+description = "NearLink strategy layer — tunable parameters, declarative adaptation, outcome records"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# NOTE ON LAYERING — read before moving this crate.
+#
+# This crate sits *below* the engine and *outside* the closed core on purpose. The blueprint splits
+# NearLink into an open shell and a closed punch engine (`nearLink-core`, blueprint §6), and the
+# adaptation layer belongs to the open side: "the program may be changed by the agent in its
+# environment" is a promise about the shell, and it would be broken by a layer that only exists
+# inside the binary nobody outside can rebuild.
+#
+# It depends on `nearlink-plugin-abi` (for the vocabulary it shares with plugins) and on nothing
+# else in the workspace, so the engine can read its parameters without gaining a dependency on
+# configuration files, and a tool can inspect or write an adaptation without linking an engine.
+
+[dependencies]
+nearlink-plugin-abi = { path = "../nearlink-plugin-abi" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -53,6 +53,36 @@ CAPABILITIES
   Actions that change this machine exist (firewall rule, UPnP client, network service restart).
   They require a token the user grants through a consent step you cannot perform. That boundary
   is deliberate.
+
+WHAT I AM TUNED TO
+  diagnose_network also reports a strategy section: the timings I currently run with, the
+  adaptations in force and who wrote each one, anything I was told to apply and refused, and what
+  I have learned on each kind of network. The files behind it are ordinary JSON under the
+  product's data directory (strategy/ inside it) — reading them is how you see what has been
+  changed on this machine, and writing one is how you change how I try.
+
+  Those files can change one thing only: how I try.
+
+HOW TO CHANGE HOW I TRY
+  POST /api/v1/strategy            one adaptation rule, as JSON: id, when, params, why, source,
+                                   expires_at (recommended), note. Validated against what this build reads
+                                   (diagnosis strategy.wired lists it), merged into the local
+                                   agent's layer, and journalled: the record names what the rule
+                                   replaced, so undoing it is data, not a reconstruction.
+  POST /api/v1/strategy/rollback   with an id undoes that rule's latest write; with no body
+                                   fields it undoes the most recent one; with composition=true it
+                                   puts back the previous mount list. Undoing an undo is a redo —
+                                   say which you mean.
+  Writing a rule that names a parameter this build does not read is refused with the list of
+  what it does. A refused write touches no file.
+  These endpoints change MY OWN configuration file — the same act as the local user editing it
+  by hand, which is exactly the permission they carry: what the user can do, you can do here;
+  what the user cannot (what gets reported, what needs consent, whom I may talk to) is not
+  behind these endpoints at all. What I report, whether I ask for permission,
+  and who I am allowed to talk to are not parameters, and no value in them reaches those layers.
+  If you write an adaptation, read the strategy section back before you tell the user it helped:
+  a change nobody verified is a change whose effect is unknown, and 'worse' and 'no change' are
+  answers I will give you rather than hide.
 ";
 
 /// The machine-readable identity, mirroring the blueprint's manifest shape.
@@ -116,5 +146,31 @@ mod tests {
         assert!(AGENT_MANIFEST.contains("not ask again"));
         assert!(AGENT_MANIFEST.contains("unverified"));
         assert!(AGENT_MANIFEST.contains("refusal is correct behaviour"));
+    }
+
+    #[test]
+    fn the_manifest_documents_the_write_surface_and_its_permission_class() {
+        // A model that can read the diagnosis must be able to find the write path too — and the
+        // sentence that bounds it, or the first thing it tries to write is the thing that is not
+        // behind the endpoint.
+        assert!(AGENT_MANIFEST.contains("POST /api/v1/strategy"));
+        assert!(AGENT_MANIFEST.contains("what the user can do"));
+        // The manifest is hard-wrapped prose; assertions match on phrases, not sentences.
+        let flattened = AGENT_MANIFEST.replace("
+  ", " ");
+        assert!(
+            flattened.contains("is not behind these endpoints"),
+            "the boundary sentence must survive the wrapping"
+        );
+    }
+
+    #[test]
+    fn agent_manifest_says_the_strategy_files_can_change_how_it_tries_and_nothing_else() {
+        // The boundary an agent has to know before it writes to those files: a program that can be
+        // adjusted by its environment must say what the adjustment cannot reach, or the first thing
+        // an agent will try is adjusting the part that is supposed to be out of bounds.
+        assert!(AGENT_MANIFEST.contains("strategy section"));
+        assert!(AGENT_MANIFEST.contains("how I try"));
+        assert!(AGENT_MANIFEST.contains("not parameters"));
     }
 }

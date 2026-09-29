@@ -15,7 +15,7 @@
 
 use nearlink_plugin_abi::{
     FailureReason, NetworkEnvironment, PluginId, PluginKind, PluginOutput, PunchContext,
-    PunchPlugin, PUNCH_INTERVAL_MS,
+    PunchPlugin,
 };
 use nearlink_protocol::{Candidate, Message};
 use std::net::SocketAddr;
@@ -48,7 +48,9 @@ impl PunchPlugin for UdpPunchPlugin {
 
         let probe = Message::Punch { session: ctx.session }.encode();
         let deadline = Instant::now() + ctx.budget;
-        let interval = std::time::Duration::from_millis(PUNCH_INTERVAL_MS);
+        // The cadence comes from the attempt's context, not from a constant: it is the number a
+        // network most often disagrees with, and the deployment owns it.
+        let interval = ctx.punch_interval;
 
         while Instant::now() < deadline {
             // Probe every candidate each round rather than sweeping them in sequence: the point of
@@ -154,17 +156,12 @@ impl PunchPlugin for RouteProbePlugin {
     }
 }
 
-/// The plugins that ship with NearLink, ready to register.
-///
-/// An explicit list rather than an automatic registration at load time: a plugin that installs
-/// itself is one an operator cannot decline, and the ability to *not* run a technique is half of
-/// what the plugin system is for.
-pub fn builtin_plugins() -> Vec<std::sync::Arc<dyn PunchPlugin>> {
-    vec![
-        std::sync::Arc::new(RouteProbePlugin),
-        std::sync::Arc::new(UdpPunchPlugin),
-    ]
-}
+// The list of built-ins used to live here, as `builtin_plugins()`. It is gone, deliberately: a
+// function that returns "the techniques this build has" is a second answer to a question the
+// composition already answers, and the two would drift. The built-ins are entries in
+// `crate::plugins::CATALOGUE` now, which is also what makes each of them separately mountable and
+// separately removable — see the note at the top of this file about built-ins getting the same
+// scrutiny as anything else.
 
 #[cfg(test)]
 mod tests {
@@ -217,6 +214,7 @@ mod tests {
         let ctx = PunchContext {
             socket: &punch_socket,
             peer_candidates: &candidates,
+            punch_interval: Duration::from_millis(nearlink_plugin_abi::PUNCH_INTERVAL_MS),
             budget: Duration::from_millis(300),
             session: nearlink_protocol::SessionId::random(),
         };
@@ -235,6 +233,7 @@ mod tests {
         let ctx = PunchContext {
             socket: &punch_socket,
             peer_candidates: &[],
+            punch_interval: Duration::from_millis(nearlink_plugin_abi::PUNCH_INTERVAL_MS),
             budget: Duration::from_secs(5),
             session: nearlink_protocol::SessionId::random(),
         };
@@ -277,6 +276,7 @@ mod tests {
         let ctx = PunchContext {
             socket: &punch_socket,
             peer_candidates: &candidates,
+            punch_interval: Duration::from_millis(nearlink_plugin_abi::PUNCH_INTERVAL_MS),
             budget: Duration::from_secs(3),
             session: nearlink_protocol::SessionId::random(),
         };
@@ -313,6 +313,7 @@ mod tests {
         let ctx = PunchContext {
             socket: &punch_socket,
             peer_candidates: &candidates,
+            punch_interval: Duration::from_millis(nearlink_plugin_abi::PUNCH_INTERVAL_MS),
             budget: Duration::from_secs(2),
             session,
         };
@@ -327,13 +328,34 @@ mod tests {
 
     #[test]
     fn the_builtins_are_ordinary_plugins() {
-        // The property this file exists to preserve: nothing about them is special-cased.
-        let plugins = builtin_plugins();
-        assert_eq!(plugins.len(), 2);
-        let kinds: Vec<PluginKind> = plugins.iter().map(|p| p.kind()).collect();
+        // The property this file exists to preserve: nothing about them is special-cased. They are
+        // reachable through the same catalogue as everything else, one plugin each, and are
+        // `Arc<dyn PunchPlugin>` like any third-party technique.
+        let plugins = crate::plugins::default_plugins();
+        assert_eq!(
+            plugins.len(),
+            crate::plugins::CATALOGUE.len(),
+            "the default composition is the whole catalogue"
+        );
+
+        let ids: Vec<nearlink_plugin_abi::PluginId> = [
+            nearlink_plugin_abi::PluginId::new("route-probe", "1.0.0"),
+            nearlink_plugin_abi::PluginId::new("udp-punch", "1.0.0"),
+        ]
+        .into_iter()
+        .collect();
+        let built: Vec<Arc<dyn PunchPlugin>> = [
+            crate::plugins::Technique::RouteProbe.build(),
+            crate::plugins::Technique::UdpPunch.build(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(built.len(), 2);
+        for technique in &built {
+            assert!(ids.contains(&technique.id()), "unexpected id: {}", technique.id());
+        }
+        let kinds: Vec<PluginKind> = built.iter().map(|t| t.kind()).collect();
         assert!(kinds.contains(&PluginKind::CandidateSource));
         assert!(kinds.contains(&PluginKind::Puncher));
-        // And they are all Arc-able trait objects, like any third-party plugin.
-        let _: Vec<Arc<dyn PunchPlugin>> = plugins;
     }
 }

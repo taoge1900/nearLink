@@ -24,6 +24,10 @@ const CALLER_ID: &str = "111222333";
 const LISTENER_ID: &str = "987654321";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A demo writes no product state: outcomes recorded here would later be read back as evidence
+    // about a network that was never involved. The same override an operator may use.
+    std::env::set_var("NEARLINK_DATA_DIR", std::env::temp_dir().join("nearlink-demo-state"));
+
     let signal_addr = spawn_signaling_server();
     println!("signalling server on {signal_addr}");
 

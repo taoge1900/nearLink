@@ -32,16 +32,20 @@
   "paths": {
     "/api/v1/diagnosis": {
       "get": {
-        "tags": ["read"],
+        "tags": [
+          "read"
+        ],
         "operationId": "getDiagnosis",
         "summary": "Read the current connectivity state and what is blocking a direct link",
-        "description": "Call this FIRST, before suggesting or attempting any repair, whenever the user reports that a connection is slow, unstable, or refuses to establish. Do not guess at causes: this operation reports what was actually measured.\n\nThe response separates 'what is wrong' (blockers) from 'what the network looks like' (network_environment). Each blocker carries a solution_hint written for you to act on, and a flag saying whether fixing it needs privileges.\n\nWhen a blocker's fix needs privileges, explain it to the user in their own language and ask once. If they decline, report the current state and stop — do not re-ask, and do not present network terminology as a choice the user must make.",
+        "description": "Call this FIRST, before suggesting or attempting any repair, whenever the user reports that a connection is slow, unstable, or refuses to establish. Do not guess at causes: this operation reports what was actually measured.\n\nThe response separates 'what is wrong' (blockers) from 'what the network looks like' (network_environment). Each blocker carries a solution_hint written for you to act on, and a flag saying whether fixing it needs privileges.\n\nWhen a blocker's fix needs privileges, explain it to the user in their own language and ask once. If they decline, report the current state and stop — do not re-ask, and do not present network terminology as a choice the user must make.\n\nThe response also carries a strategy section: what this machine has been tuned to, what it has learned per kind of network, and any adaptation it was told about but did not apply. Read it when the reported timings, or the connection behaviour, are not what you expect — and when you have written an adaptation, read it back here rather than assuming it took effect.",
         "responses": {
           "200": {
             "description": "Current diagnosis",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Diagnosis" }
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnosis"
+                }
               }
             }
           }
@@ -50,7 +54,9 @@
     },
     "/api/v1/actions": {
       "post": {
-        "tags": ["action"],
+        "tags": [
+          "action"
+        ],
         "operationId": "runAction",
         "summary": "Perform a repair that the user has authorized",
         "description": "Call this only after (a) getDiagnosis identified a specific blocker, (b) its solution_hint names this action, and (c) the user has authorized it. If no valid authorization token is presented the call is refused — this refusal is correct behaviour, not an error to work around.\n\nThe action whitelist is closed. Calling anything not listed here is a client bug; do not attempt to discover additional actions.\n\nPrefer the least invasive action that resolves the blocker. test_connection costs nothing and should be preferred whenever it is sufficient to confirm a diagnosis.",
@@ -58,7 +64,9 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ActionRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/ActionRequest"
+              }
             }
           }
         },
@@ -67,7 +75,9 @@
             "description": "Action executed (or a no-op reported honestly)",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ActionResult" }
+                "schema": {
+                  "$ref": "#/components/schemas/ActionResult"
+                }
               }
             }
           },
@@ -82,14 +92,146 @@
     },
     "/agent-manifest.txt": {
       "get": {
-        "tags": ["read"],
+        "tags": [
+          "read"
+        ],
         "operationId": "getAgentManifest",
         "summary": "Plain-language self-description, written for a model to read",
         "description": "Fetch this once when you first encounter NearLink on a machine, before calling anything else. It states what NearLink is, which states call for which action, and how to call it — in prose, because prose is what transfers across models without training.",
         "responses": {
           "200": {
             "description": "Manifest text",
-            "content": { "text/plain": { "schema": { "type": "string" } } }
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/strategy": {
+      "post": {
+        "tags": [
+          "write"
+        ],
+        "operationId": "writeAdaptation",
+        "summary": "Write one adaptation rule: validated, merged into the local agent's layer, journalled",
+        "description": "The 'living program' surface. The body is one adaptation rule (id, when, params, why, source, expires_at?, note?). Writes name parameters this build actually reads — GET /api/v1/diagnosis strategy.wired is the list — and a rule naming anything else is refused with 409 and touches no file. A rule with an existing id replaces that rule; the journal entry records what it replaced, which is what rollback restores.\\n\\nPermission class: this changes the product's own configuration file in the user's own directory — the same act as the local user editing it, which is the boundary: what the user can do, the local agent can do here. The endpoint is loopback-only. What it cannot reach is structural: the upload set, the authorization list and the plugin sandbox are not files this path writes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "params",
+                  "why",
+                  "source"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Stable name; rollback names it."
+                  },
+                  "when": {
+                    "type": "object",
+                    "description": "Environment match: {ipv6_usable?, isp?}. Absent means unconditional — say why you mean that."
+                  },
+                  "params": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "integer"
+                    },
+                    "description": "Parameter values; every key must be in strategy.wired."
+                  },
+                  "why": {
+                    "type": "string",
+                    "enum": [
+                      "stun_blocked",
+                      "inbound_blocked",
+                      "mapping_expires_fast",
+                      "first_packet_dropped",
+                      "carrier_rate_limits",
+                      "ipv6_unusable",
+                      "handshake_too_slow",
+                      "observed_latency",
+                      "manual"
+                    ]
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "builtin",
+                      "knowledge",
+                      "local_agent",
+                      "user"
+                    ]
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Strongly recommended: an adaptation made for a condition that changes is otherwise indistinguishable from a permanent bug."
+                  },
+                  "note": {
+                    "type": "string",
+                    "description": "Local only, never uploaded."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Written; the journal entry names what the rule replaced."
+          },
+          "400": {
+            "description": "Not a valid rule."
+          },
+          "409": {
+            "description": "Refused — e.g. a parameter this build does not read; no file touched."
+          }
+        }
+      }
+    },
+    "/api/v1/strategy/rollback": {
+      "post": {
+        "tags": [
+          "write"
+        ],
+        "operationId": "rollbackStrategy",
+        "summary": "Undo: the last adaptation write, one by id, or the last composition change",
+        "description": "Rollback restores data the journal already holds: a rule's previous params (a rule that was new is removed), or — with composition:true — the previous mount list written back to composition.json. Undoing an undo is a redo; to walk further back, name the id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Roll back this rule's latest write. Absent: the most recent one."
+                  },
+                  "composition": {
+                    "type": "boolean",
+                    "description": "true: put back the previous mount list instead."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The journal entry the undo produced, or 'nothing to roll back'."
+          },
+          "409": {
+            "description": "Nothing with that id, or a category error."
           }
         }
       }
@@ -100,20 +242,35 @@
       "Diagnosis": {
         "type": "object",
         "description": "What was measured, not what was assumed. A field that could not be determined is reported as unknown rather than omitted, so that 'absent' never has to be guessed at.",
-        "required": ["status", "blockers", "network_environment"],
+        "required": [
+          "status",
+          "blockers",
+          "network_environment"
+        ],
         "properties": {
           "status": {
             "type": "string",
-            "enum": ["ok", "direct", "relayed", "no_direct_path", "engine_unavailable"],
+            "enum": [
+              "ok",
+              "direct",
+              "relayed",
+              "no_direct_path",
+              "engine_unavailable"
+            ],
             "description": "Current link state. 'relayed' means connected but through a fallback path — degraded, not broken. Never present it to the user as an error."
           },
           "blockers": {
             "type": "array",
             "description": "Obstacles that are preventing, or degrading, a direct link. Empty means nothing was found wrong. Absence of a blocker is not proof the network is optimal — only that nothing was detected.",
-            "items": { "$ref": "#/components/schemas/Blocker" }
+            "items": {
+              "$ref": "#/components/schemas/Blocker"
+            }
           },
           "network_environment": {
             "$ref": "#/components/schemas/NetworkEnvironment"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/StrategyReport"
           },
           "sampled_at": {
             "type": "string",
@@ -122,9 +279,277 @@
           }
         }
       },
+      "StrategyReport": {
+        "type": "object",
+        "description": "What this machine has been tuned to, what it has learned, and what it was told. Read-only: nothing here can change a setting, and the files behind it are the only way anything is changed — which is deliberate, so that a change is inspectable, diffable and reversible by whoever finds it.",
+        "required": [
+          "data_dir",
+          "params",
+          "wired",
+          "applied",
+          "refusals"
+        ],
+        "properties": {
+          "data_dir": {
+            "type": "string",
+            "description": "Where the strategy files live, so a reader can go and look at what has been changed on this machine."
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "The timing and patience a connection attempt currently runs with, after the adaptation layers are resolved for this machine's environment. Values are milliseconds for *_ms, seconds for *_secs, and counts for the rest."
+          },
+          "wired": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The parameter keys this build actually reads. A layer naming anything else is refused rather than accepted and ignored — a configuration file that silently does nothing turns 'I tuned this' into a belief with no evidence behind it."
+          },
+          "applied": {
+            "type": "array",
+            "description": "Adaptations currently in force, in the order applied. Empty means this machine runs the defaults.",
+            "items": {
+              "$ref": "#/components/schemas/AppliedAdaptation"
+            }
+          },
+          "refusals": {
+            "type": "array",
+            "description": "Adaptations that did not take effect, each with the reason. Read this first when the reported parameters are not the ones the layer files appear to ask for.",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "reason"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "The rule's id, or a placeholder naming the layer when the fault is the layer's own."
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "What was wrong, in the words of whatever refused it."
+                }
+              }
+            }
+          },
+          "layer_problems": {
+            "type": "array",
+            "description": "Layer files that could not be read at all — a typo, a torn write, or a format from a newer version. Present so that a file which appears to have been applied but was not can be told apart from one that was.",
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "detail"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "in_effect": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The changes in force, after rollbacks are folded in. This is the answer to 'what has actually been done to this machine' — an id disappearing from this list means it was undone, not that it never happened."
+          },
+          "recent_changes": {
+            "type": "array",
+            "description": "The most recent changes, oldest first, as recorded and dated.",
+            "items": {
+              "$ref": "#/components/schemas/StrategyChange"
+            }
+          },
+          "records": {
+            "type": "array",
+            "description": "This machine's own outcomes, per kind of network. This is what 'the second time on this machine' refers to.",
+            "items": {
+              "type": "object",
+              "required": [
+                "environment",
+                "techniques"
+              ],
+              "properties": {
+                "environment": {
+                  "type": "string",
+                  "description": "The bucket these outcomes belong to: carrier and whether a usable IPv6 address is present. Never an address, a hostname or a session."
+                },
+                "techniques": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "technique",
+                      "successes",
+                      "failures",
+                      "consecutive_failures"
+                    ],
+                    "properties": {
+                      "technique": {
+                        "type": "string",
+                        "description": "The technique, name@version."
+                      },
+                      "successes": {
+                        "type": "integer"
+                      },
+                      "failures": {
+                        "type": "integer"
+                      },
+                      "consecutive_failures": {
+                        "type": "integer",
+                        "description": "What the retirement rule counts; reset by a success, because a technique that works sometimes is conditional rather than broken."
+                      },
+                      "success_rate": {
+                        "type": "number",
+                        "description": "Absent when the technique has never been tried here. Report absence as unknown rather than as zero."
+                      },
+                      "mean_success_ms": {
+                        "type": "integer",
+                        "description": "Mean duration of a successful attempt."
+                      },
+                      "last_seen_at": {
+                        "type": "string",
+                        "format": "date-time"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "records_problem": {
+            "type": "string",
+            "description": "Set when the record file existed but could not be read. 'Started fresh this time' and 'there was nothing to start from' are different facts, and only one of them is worth investigating."
+          }
+        }
+      },
+      "AppliedAdaptation": {
+        "type": "object",
+        "description": "An adaptation that took effect, and what it changed. Its inverse was recorded at the moment it was applied, which is what makes undoing it arithmetic rather than a second decision.",
+        "required": [
+          "id",
+          "source",
+          "why",
+          "changed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The rule's id, stable enough to roll back by."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "builtin",
+              "knowledge",
+              "local_agent",
+              "user"
+            ],
+            "description": "Who wrote it. Layers stack in this order — shipped defaults, shared knowledge, this machine's own agent, a person — so a later one overrides an earlier one."
+          },
+          "why": {
+            "type": "string",
+            "enum": [
+              "stun_blocked",
+              "inbound_blocked",
+              "mapping_expires_fast",
+              "first_packet_dropped",
+              "carrier_rate_limits",
+              "ipv6_unusable",
+              "handshake_too_slow",
+              "observed_latency",
+              "manual"
+            ],
+            "description": "The reason, as vocabulary rather than prose: a reason has to be reportable without reviewing every sentence anyone ever wrote, and countable — 'how often is the first packet dropped' can only be asked of fields known in advance."
+          },
+          "changed": {
+            "type": "object",
+            "description": "Key to (before, after), for every field this adaptation moved. A rule that named a field and set it to the value it already had is absent here, because it changed nothing.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "StrategyChange": {
+        "type": "object",
+        "description": "One journal entry: a change, its undo, or a measurement of what a change did. Append-only — an undo is a new entry rather than the erasure of the old one, because the question the journal answers is 'what has been done to this machine, and by whom'.",
+        "required": [
+          "id",
+          "kind",
+          "at",
+          "actor",
+          "why",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "applied",
+              "rolled_back",
+              "verified"
+            ],
+            "description": "'rolled_back' means a previous change was undone; 'verified' means its outcome was measured afterwards and is carried in verdict."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "actor": {
+            "type": "string",
+            "description": "Who: an agent's name, 'user', or the source of a downloaded layer."
+          },
+          "why": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "builtin",
+              "knowledge",
+              "local_agent",
+              "user"
+            ]
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "improved",
+              "no_change",
+              "worse",
+              "unknown"
+            ],
+            "description": "What the comparison said. 'unknown' means too few attempts have happened since the change to say anything, which is the honest answer rather than a flattering one."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "Blocker": {
         "type": "object",
-        "required": ["type", "detail", "requires_privilege"],
+        "required": [
+          "type",
+          "detail",
+          "requires_privilege"
+        ],
         "properties": {
           "type": {
             "type": "string",
@@ -160,10 +585,19 @@
         "type": "object",
         "description": "Anonymised description of the network. Everything here is already aggregated to the point where it cannot identify a person.",
         "properties": {
-          "isp": { "type": "string", "description": "Carrier, if resolvable." },
+          "isp": {
+            "type": "string",
+            "description": "Carrier, if resolvable."
+          },
           "nat_type": {
             "type": "string",
-            "enum": ["full_cone", "restricted_cone", "port_restricted", "symmetric", "unknown"]
+            "enum": [
+              "full_cone",
+              "restricted_cone",
+              "port_restricted",
+              "symmetric",
+              "unknown"
+            ]
           },
           "has_public_ipv6": {
             "type": "boolean",
@@ -171,23 +605,36 @@
           },
           "address_family_in_use": {
             "type": "string",
-            "enum": ["ipv4", "ipv6", "unknown"]
+            "enum": [
+              "ipv4",
+              "ipv6",
+              "unknown"
+            ]
           }
         }
       },
       "ActionRequest": {
         "type": "object",
-        "required": ["action"],
+        "required": [
+          "action"
+        ],
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["test_connection", "add_firewall_rule", "enable_upnp_client", "restart_network_service"],
+            "enum": [
+              "test_connection",
+              "add_firewall_rule",
+              "enable_upnp_client",
+              "restart_network_service"
+            ],
             "description": "Closed whitelist. 'test_connection' is read-only and safe; the others are privileged."
           },
           "params": {
             "type": "object",
             "description": "Action-specific parameters, validated against the whitelist. Never used to pass arbitrary system commands.",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "authorization_token": {
             "type": "string",
@@ -197,9 +644,15 @@
       },
       "ActionResult": {
         "type": "object",
-        "required": ["action", "performed", "outcome"],
+        "required": [
+          "action",
+          "performed",
+          "outcome"
+        ],
         "properties": {
-          "action": { "type": "string" },
+          "action": {
+            "type": "string"
+          },
           "performed": {
             "type": "boolean",
             "description": "False when the action was unnecessary or already in effect. Report that honestly rather than implying a change was made."

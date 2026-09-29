@@ -22,7 +22,23 @@ rust-version.workspace = true
 [dependencies]
 nearlink-protocol = { path = "../nearlink-protocol" }
 nearlink-plugin-abi = { path = "../nearlink-plugin-abi" }
+# For the parameter set and the durable outcome record. The engine reads both and writes neither:
+# loading a layer file is the shell's business, which keeps the environment-specific adaptation out
+# of the binary that is meant to be identical on every machine (see the layering note above).
+nearlink-strategy = { path = "../nearlink-strategy" }
+# The composition kernel. The engine contributes capabilities to a context rather than owning the
+# set of capabilities it has: which techniques exist is decided by whoever composes the program.
+nearlink-context = { path = "../nearlink-context" }
 aes-gcm = "0.10"
 curve25519-dalek = "4"
 rand = "0.8"
 ring = "0.17"
+# Only for SO_SNDBUF/SO_RCVBUF on the link socket. A bulk sender over a default 64 KiB receive
+# buffer loses datagrams to the kernel before the network gets a chance to, and the reliability
+# layer above the engine then spends its retransmits on loss the OS invented. Best-effort: a
+# platform that refuses the option keeps working with default buffers.
+socket2 = "0.5"
+
+[dev-dependencies]
+# The documentation examples are JSON, so the test that checks them has to parse JSON.
+serde_json = { workspace = true }

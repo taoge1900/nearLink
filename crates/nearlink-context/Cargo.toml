@@ -1,0 +1,22 @@
+[package]
+name = "nearlink-context"
+description = "NearLink composition kernel — one context, reversible effects, reactive dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# NOTE ON DEPENDENCIES — this crate has none, and that is the design.
+#
+# It is the mechanism, not a product: services, effects and the bookkeeping that unwinds them. Every
+# dependency it gained would be a reason it could not sit under everything else in the workspace, and
+# a reason a deployment could not audit what the composition layer is able to reach.
+#
+# It is deliberately *not* called a framework. Cordis is a framework; what is taken from it here is
+# two mechanisms (revertible effects, reactive dependencies) and one rule (no hardcoded tunables),
+# which is what a program needs in order to be composed at runtime. See
+# `../../参考/技术方向-一切皆插件与可逆效果.md` in the workspace for the full accounting of what was
+# taken and what was deliberately left behind.
+
+[dependencies]

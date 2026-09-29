@@ -96,8 +96,207 @@ pub struct Diagnosis {
     pub blockers: Vec<Blocker>,
     /// Anonymised environment description.
     pub network_environment: NetworkEnvironment,
+    /// What the strategy layer is tuned to, what it has learned, and what it has been told.
+    ///
+    /// Absent when the source has no strategy files to read, which is a legitimate state — a fresh
+    /// machine, or a source that is a test double.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<StrategyReport>,
     /// When this was measured. Measurements age; callers must not present stale numbers as live.
     pub sampled_at: String,
+}
+
+/// What the strategy layer is tuned to on this machine, and what it has learned.
+///
+/// This is how an agent **sees the effect of what it wrote**: the layers, the journal and the records
+/// are plain files an agent may edit, and this section is the read-back. Nothing here is an action —
+/// the action whitelist in `auth.rs` did not move, and this report cannot change anything.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyReport {
+    /// Where these files live, so the reader can go and look.
+    pub data_dir: String,
+    /// The parameters a connection attempt runs with, after the layers are resolved for this
+    /// environment.
+    pub params: nearlink_strategy::StrategyParams,
+    /// The parameter keys this build actually reads. A layer naming anything else is refused rather
+    /// than accepted and ignored.
+    pub wired: Vec<String>,
+    /// Adaptations currently in force, in the order they were applied.
+    pub applied: Vec<nearlink_strategy::AppliedRule>,
+    /// Adaptations that did not take effect, with the reason. Worth reading first when the tuned
+    /// parameters are not the ones the layers appear to ask for.
+    pub refusals: Vec<nearlink_strategy::Refusal>,
+    /// Layer files that could not be read at all.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layer_problems: Vec<nearlink_strategy::LayerProblem>,
+    /// The ids of the changes the journal says are in force — after rollbacks are folded in, which
+    /// is the answer to "what has actually been done to this machine".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub in_effect: Vec<String>,
+    /// The most recent changes, oldest first, as recorded and dated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<nearlink_strategy::JournalEntry>,
+    /// Durable outcomes, per environment. This is the machine's own evidence about what works here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<EnvironmentRecords>,
+    /// Set when the record file existed but could not be read — "started fresh" and "there was
+    /// nothing to start from" are different facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records_problem: Option<String>,
+    /// What this machine is made of: the composition file, its refusals, and its recent changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composition: Option<CompositionState>,
+}
+
+/// The composition as the files state it.
+///
+/// File-based on purpose: the diagnosis may run in a different process from the one that
+/// composed itself, and the files are the shared truth between them. What a composition *means*
+/// (which names this build can mount) lives in the engine's catalogue, which this report does
+/// not link — a name the file asks for that the build cannot mount shows up in `refusals` when
+/// the composing process reports, and here as a name with no annotation, which is honest about
+/// what a file alone can say.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompositionState {
+    /// Whether the file deferred to the built-in composition (`mount` absent) — different from
+    /// an empty list, which asks for *nothing*.
+    pub builtin: bool,
+    /// The plugins asked for, in file order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount: Option<Vec<String>>,
+    /// Set when a composition file exists but could not be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The composition changes the journal records, newest last. The previous list in each is
+    /// the inverse: what to restore to undo it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<CompositionChange>,
+}
+
+/// One recorded composition change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompositionChange {
+    /// When.
+    pub at: String,
+    /// Who — `composition-file` for a file edit, or an agent's name.
+    pub actor: String,
+    /// What is mounted now.
+    pub mount: Vec<String>,
+    /// What it replaced — the inverse.
+    pub previous_mount: Vec<String>,
+}
+
+/// What one environment's outcomes look like.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentRecords {
+    /// The bucket: which kind of network these outcomes belong to. Carrier and IPv6 usability only —
+    /// never an address.
+    pub environment: String,
+    /// The techniques tried here, most successful first.
+    pub techniques: Vec<TechniqueRow>,
+}
+
+/// One technique's record in one environment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TechniqueRow {
+    /// The technique, `name@version`.
+    pub technique: String,
+    /// Attempts that opened a path.
+    pub successes: u64,
+    /// Attempts that did not.
+    pub failures: u64,
+    /// Consecutive failures — what the retirement rule counts.
+    pub consecutive_failures: u32,
+    /// Success rate, absent when the technique has never been tried here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+    /// Mean duration of a successful attempt, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_success_ms: Option<u64>,
+    /// When this environment was last seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+}
+
+/// How many journal entries the report carries. Enough to see the recent history without turning a
+/// diagnosis into a log dump.
+const RECENT_CHANGES: usize = 20;
+
+impl StrategyReport {
+    /// Reads the strategy layer from `dir`. Never fails: an unreadable piece is reported inside the
+    /// report, because a diagnosis that gives up tells the reader nothing.
+    pub fn read(
+        dir: &std::path::Path,
+        env: &nearlink_strategy::NetworkEnvironment,
+        now: &str,
+    ) -> Self {
+        let strategy = nearlink_strategy::load_strategy(
+            nearlink_strategy::StrategyParams::default(),
+            &dir.join(nearlink_strategy::LAYERS_DIR_NAME),
+            env,
+            now,
+        );
+        let journal =
+            nearlink_strategy::Journal::load(dir.join(nearlink_strategy::JOURNAL_FILE_NAME));
+        let records =
+            nearlink_strategy::RecordStore::load(dir.join(nearlink_strategy::RECORDS_FILE_NAME));
+
+        let (composition_file, composition_problem) =
+            nearlink_strategy::load_composition(&dir);
+        let changes: Vec<CompositionChange> = journal
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind == nearlink_strategy::JournalKind::Composed)
+            .map(|entry| CompositionChange {
+                at: entry.at.clone(),
+                actor: entry.actor.clone(),
+                mount: entry.mount.clone().unwrap_or_default(),
+                previous_mount: entry.previous_mount.clone().unwrap_or_default(),
+            })
+            .collect();
+        let composition = CompositionState {
+            builtin: composition_file.is_builtin(),
+            mount: composition_file.mount.clone(),
+            problem: composition_problem.map(|p| p.to_string()),
+            changes,
+        };
+
+        let entries = journal.entries();
+        let recent_changes =
+            entries[entries.len().saturating_sub(RECENT_CHANGES)..].to_vec();
+
+        let mut per_environment = Vec::new();
+        for environment in records.environments() {
+            let techniques = records
+                .for_environment(&environment)
+                .into_iter()
+                .map(|(technique, record)| TechniqueRow {
+                    technique,
+                    successes: record.successes,
+                    failures: record.failures,
+                    consecutive_failures: record.consecutive_failures,
+                    success_rate: record.success_rate(),
+                    mean_success_ms: record.mean_success_ms,
+                    last_seen_at: record.last_seen_at,
+                })
+                .collect();
+            per_environment.push(EnvironmentRecords { environment, techniques });
+        }
+
+        Self {
+            data_dir: dir.display().to_string(),
+            params: strategy.params,
+            wired: nearlink_strategy::StrategyParams::WIRED.iter().map(|k| (*k).to_string()).collect(),
+            applied: strategy.applied,
+            refusals: strategy.refusals,
+            layer_problems: strategy.problems,
+            in_effect: journal.in_effect().into_iter().map(|e| e.id.clone()).collect(),
+            recent_changes,
+            records: per_environment,
+            records_problem: records.load_problem().map(str::to_string),
+            composition: Some(composition),
+        }
+    }
 }
 
 /// One adapter's IPv6 binding state, as read from the system.
@@ -121,6 +320,13 @@ pub trait DiagnosisSource {
     fn global_ipv6_addresses(&self) -> Result<Vec<String>, String>;
     /// Whether an outbound UDP probe reached the network. `None` = could not be determined.
     fn outbound_udp_probe(&self) -> Option<bool>;
+    /// What the strategy layer is tuned to and has learned on this machine.
+    ///
+    /// Defaulted to "nothing to report" so that a test double does not have to own a data directory:
+    /// a source with no product files on disk is a legitimate source, not a broken one.
+    fn strategy_report(&self) -> Option<StrategyReport> {
+        None
+    }
 }
 
 /// Reads real system state on Windows via `Get-NetAdapterBinding` / `Get-NetIPAddress`.
@@ -189,6 +395,20 @@ impl DiagnosisSource for WindowsSource {
             Ok(_) => Some(true),
             Err(_) => Some(false),
         }
+    }
+
+    fn strategy_report(&self) -> Option<StrategyReport> {
+        // The same environment the connection path resolves against, so that a rule shown as in
+        // force here is a rule that is actually being applied. Local addresses are left empty
+        // because they do not participate in adaptation matching — only the carrier and IPv6
+        // usability do — and inventing them would make the report describe a machine that is not
+        // this one.
+        let env = nearlink_strategy::environment(Vec::new(), false, None);
+        Some(StrategyReport::read(
+            &nearlink_strategy::strategy_dir(),
+            &env,
+            &now_iso8601(),
+        ))
     }
 }
 
@@ -304,6 +524,7 @@ pub fn diagnose(source: &dyn DiagnosisSource) -> Diagnosis {
             has_public_ipv6: has_global,
             address_family_in_use: unknown_family(),
         },
+        strategy: source.strategy_report(),
         sampled_at: now_iso8601(),
     }
 }
@@ -355,6 +576,113 @@ mod tests {
 
     fn binding(name: &str, enabled: bool) -> AdapterBinding {
         AdapterBinding { name: name.into(), enabled }
+    }
+
+    #[test]
+    fn the_report_shows_what_the_layers_ask_for_and_what_the_records_say() {
+        // The read-back an agent needs: it writes a layer, and this is how it sees that the layer
+        // took effect — and that it did not, when it did not.
+        use nearlink_strategy as st;
+        let dir = std::env::temp_dir().join("nearlink-mcp-strategy-report-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(st::LAYERS_DIR_NAME)).unwrap();
+
+        let layer = st::AdaptationLayer {
+            version: st::LAYER_FORMAT_VERSION,
+            note: Some("test".into()),
+            params: st::ParamPatch::default(),
+            rules: vec![st::AdaptationRule {
+                id: "tighter-cadence".into(),
+                when: st::EnvMatch { ipv6_usable: Some(false), isp: None },
+                params: st::ParamPatch { punch_interval_ms: Some(60), ..Default::default() },
+                why: st::Why::ObservedLatency,
+                source: st::Provenance::LocalAgent,
+                expires_at: None,
+                note: None,
+            }],
+        };
+        std::fs::write(
+            dir.join(st::LAYERS_DIR_NAME).join("20-local.json"),
+            serde_json::to_string(&layer).unwrap(),
+        )
+        .unwrap();
+
+        let env = st::environment(Vec::new(), false, None);
+        let mut records = st::RecordStore::load(dir.join(st::RECORDS_FILE_NAME));
+        records.note(
+            &env,
+            &st::PluginId::new("udp-punch", "1.0.0"),
+            st::Outcome::Success,
+            Some(std::time::Duration::from_millis(30)),
+            "2026-09-20T00:00:00Z",
+        );
+
+        let report = StrategyReport::read(&dir, &env, "2026-09-20T01:00:00Z");
+        assert_eq!(report.params.punch_interval_ms, 60, "the rule matched this environment");
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.applied[0].changed["punch_interval_ms"], ("150".into(), "60".into()));
+        assert_eq!(report.records.len(), 1, "one environment has been seen");
+        assert_eq!(report.records[0].techniques[0].technique, "udp-punch@1.0.0");
+        assert_eq!(report.records[0].techniques[0].mean_success_ms, Some(30));
+        assert!(report.records[0].environment.contains("v6=unusable"));
+        assert_eq!(report.records_problem, None);
+
+        // And what the reader is told this build can actually tune, so a layer naming anything else
+        // is understood as refused rather than silently ignored. `stun_timeout_ms` is wired (the
+        // engine's binding carries it); the server-side pair never is — a client machine's file
+        // has no business tuning the shared signalling service.
+        assert!(report.wired.contains(&"punch_interval_ms".to_string()));
+        assert!(report.wired.contains(&"stun_timeout_ms".to_string()));
+        assert!(!report.wired.contains(&"registration_ttl_secs".to_string()));
+    }
+
+    #[test]
+    fn a_rule_written_for_another_network_is_not_shown_as_in_force() {
+        // The report must agree with the connection path about which machine this is, or the reader
+        // goes looking for a behaviour that was never there.
+        use nearlink_strategy as st;
+        let dir = std::env::temp_dir().join("nearlink-mcp-strategy-mismatch-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(st::LAYERS_DIR_NAME)).unwrap();
+        let layer = st::AdaptationLayer {
+            version: st::LAYER_FORMAT_VERSION,
+            note: None,
+            params: st::ParamPatch::default(),
+            rules: vec![st::AdaptationRule {
+                id: "for-a-named-carrier".into(),
+                when: st::EnvMatch { ipv6_usable: None, isp: Some("China Unicom".into()) },
+                params: st::ParamPatch { punch_interval_ms: Some(60), ..Default::default() },
+                why: st::Why::ObservedLatency,
+                source: st::Provenance::Knowledge,
+                expires_at: None,
+                note: None,
+            }],
+        };
+        std::fs::write(
+            dir.join(st::LAYERS_DIR_NAME).join("10-knowledge.json"),
+            serde_json::to_string(&layer).unwrap(),
+        )
+        .unwrap();
+
+        let env = st::environment(Vec::new(), false, None); // no carrier resolved here
+        let report = StrategyReport::read(&dir, &env, "2026-09-20T01:00:00Z");
+        assert_eq!(
+            report.params.punch_interval_ms,
+            nearlink_strategy::StrategyParams::default().punch_interval_ms
+        );
+        assert!(report.applied.is_empty());
+    }
+
+    #[test]
+    fn a_machine_with_no_strategy_files_reports_the_defaults_not_an_error() {
+        let dir = std::env::temp_dir().join("nearlink-mcp-strategy-empty-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = nearlink_strategy::environment(Vec::new(), false, None);
+        let report = StrategyReport::read(&dir, &env, "2026-09-20T01:00:00Z");
+        assert_eq!(report.params, nearlink_strategy::StrategyParams::default());
+        assert!(report.applied.is_empty() && report.layer_problems.is_empty());
+        assert!(report.records.is_empty());
+        assert!(report.records_problem.is_none(), "a fresh machine is not a problem to report");
     }
 
     #[test]

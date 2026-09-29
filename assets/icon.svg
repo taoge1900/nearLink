@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="nearLink">
+  <title>nearLink 方形图标（与 NearDesk 同族，仅署名不同）</title>
+  <!--
+    方形适配：两块瓷砖改为**竖向面板**铺满方形，保持一前一后、触而不连的识别特征。
+    无字是刻意的：缩到 16px 仍可辨「两个方块中间一条缝」，本图标即该版本的方形形态。
+    几何归约成一句话：**前板右缘 = 后板左缘**，缝宽 = 白描边宽。
+    缝 0.0254、前板可见宽 0.4082、后板可见宽 0.1973、圆角 0.0547、卡片圆角 0.2188。
+    无渐变 · 无阴影 · 无光晕 · 无透视 · 无 3D · 无底座支架 · 无显示器解剖细节；着色只有三色：海军蓝 #1B2A4A · 青 #00C2D1 · 白。
+  -->
+  <rect width="1024" height="1024" rx="0.2188" fill="#FFFFFF"/>
+  <!-- 后板（远端，青）：先绘制 -->
+  <rect x="620" y="176" width="228" height="672" rx="56" fill="#00C2D1" stroke="#FFFFFF" stroke-width="26"/>
+  <!-- 前板（近端，海军蓝）：后绘制，压住后板左缘 -->
+  <rect x="176" y="176" width="444" height="672" rx="56" fill="#1B2A4A" stroke="#FFFFFF" stroke-width="26"/>
+</svg>

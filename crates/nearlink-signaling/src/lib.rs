@@ -352,10 +352,23 @@ pub struct Client {
 
 impl Client {
     /// Connects to a signalling server.
+    /// [`Client::connect`], with a deployment-supplied request timeout.
+    ///
+    /// [`REQUEST_TIMEOUT`] remains the default; a machine whose signalling path is known-slow
+    /// (or known-fast) carries that fact in its adaptation file rather than a rebuilt binary.
+    pub fn connect_with_timeout(server: SocketAddr, timeout: Duration) -> std::io::Result<Self> {
+        Self::connect_at(server, timeout)
+    }
+
+    /// [`Client::connect`], with the built-in timeout.
     pub fn connect(server: SocketAddr) -> std::io::Result<Self> {
+        Self::connect_at(server, REQUEST_TIMEOUT)
+    }
+
+    fn connect_at(server: SocketAddr, timeout: Duration) -> std::io::Result<Self> {
         let stream = TcpStream::connect(server)?;
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         Ok(Self { reader: BufReader::new(stream.try_clone()?), stream })
     }
 

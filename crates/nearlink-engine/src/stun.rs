@@ -142,6 +142,12 @@ pub struct StunBinding {
     server: SocketAddr,
     /// The last observed mapping, refreshed on demand.
     mapping: Option<Mapping>,
+    /// How long to wait for one binding response, and how many to send before concluding the
+    /// server is not answering. A deployment's parameters — "this carrier's STUN answers in
+    /// 800 ms or never" is exactly the kind of fact the strategy layer exists to carry — carried
+    /// on the binding so every refresh uses them without the caller threading them through.
+    timeout: Duration,
+    attempts: u32,
 }
 
 impl StunBinding {
@@ -150,9 +156,19 @@ impl StunBinding {
     ///
     /// The socket must already be bound — its local port is half of what the mapping means.
     pub fn new(socket: UdpSocket, servers: &[&str]) -> Result<Self, StunError> {
+        Self::with_timeouts(socket, servers, STUN_TIMEOUT, ATTEMPTS)
+    }
+
+    /// Creates a binding with a deployment's patience instead of the built-in default.
+    pub fn with_timeouts(
+        socket: UdpSocket,
+        servers: &[&str],
+        timeout: Duration,
+        attempts: u32,
+    ) -> Result<Self, StunError> {
         let local = socket.local_addr()?;
         let server = resolve_first_ipv4(servers, local.is_ipv6())?;
-        let mut binding = Self { socket, server, mapping: None };
+        let mut binding = Self { socket, server, mapping: None, timeout, attempts };
         binding.refresh()?;
         Ok(binding)
     }
@@ -167,9 +183,9 @@ impl StunBinding {
         let transaction = new_transaction_id();
         let request = binding_request(&transaction);
 
-        self.socket.set_read_timeout(Some(STUN_TIMEOUT))?;
+        self.socket.set_read_timeout(Some(self.timeout))?;
         let mut malformed = false;
-        for _ in 0..ATTEMPTS {
+        for _ in 0..self.attempts {
             self.socket.send_to(&request, self.server)?;
             let mut buf = [0u8; 1024];
             match self.socket.recv_from(&mut buf) {
@@ -421,7 +437,7 @@ mod tests {
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let local = socket.local_addr().unwrap();
-        let mut binding = StunBinding { socket, server, mapping: None };
+        let mut binding = StunBinding { socket, server, mapping: None, timeout: STUN_TIMEOUT, attempts: ATTEMPTS };
         let mapping = binding.refresh().expect("discovery should succeed");
 
         assert_eq!(mapping.external, reported);
@@ -447,7 +463,7 @@ mod tests {
         // The caller has a connection budget; discovery must not be the thing that blows it.
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let mut binding = StunBinding { socket, server: dead, mapping: None };
+        let mut binding = StunBinding { socket, server: dead, mapping: None, timeout: STUN_TIMEOUT, attempts: ATTEMPTS };
         let started = Instant::now();
         let err = binding.refresh().unwrap_err();
         assert!(matches!(err, StunError::NoReply), "got {err:?}");

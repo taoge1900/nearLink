@@ -10,5 +10,9 @@ rust-version.workspace = true
 [dependencies]
 nearlink-engine = { path = "../nearlink-engine" }
 nearlink-signaling = { path = "../nearlink-signaling" }
+nearlink-strategy = { path = "../nearlink-strategy" }
+# The composition kernel: this crate builds the program out of plugins and mounts them, rather
+# than filling in a hard-coded list of capabilities.
+nearlink-context = { path = "../nearlink-context" }
 serde = { workspace = true }
 serde_json = { workspace = true }
