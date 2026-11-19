@@ -1,0 +1,15 @@
+[package]
+name = "nearlink-fleet"
+description = "NearLink fleet layer — one agent driving many machines over direct links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nearlink-protocol = { path = "../nearlink-protocol" }
+nearlink-sdk = { path = "../nearlink-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rand = "0.8"

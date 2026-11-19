@@ -209,6 +209,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nearlink-fleet"
+version = "0.1.0"
+dependencies = [
+ "nearlink-protocol",
+ "nearlink-sdk",
+ "rand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nearlink-mcp"
 version = "0.1.0"
 dependencies = [

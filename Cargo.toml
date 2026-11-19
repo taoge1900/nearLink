@@ -9,6 +9,7 @@ members = [
     "crates/nearlink-signaling",
     "crates/nearlink-sdk",
     "crates/nearlink-mcp",
+    "crates/nearlink-fleet",
 ]
 
 [workspace.package]
