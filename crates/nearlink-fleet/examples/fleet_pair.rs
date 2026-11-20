@@ -78,9 +78,13 @@ fn wait_direct(connection: &Connection, timeout: Duration) -> bool {
 fn serve(args: &[String], port: u16, silent: bool) {
     let connection = Connection::listen("controller", port, ConnectOptions::default())
         .unwrap_or_else(|e| panic!("listen on {port}: {e}"));
-    eprintln!("[{port}] listening; waiting for the controller's handshake");
-    if !wait_direct(&connection, Duration::from_secs(120)) {
-        eprintln!("[{port}] no handshake within 120s");
+    // Long by default: this is a manual harness and the other side may be a person reading a
+    // message before typing a command. A short wait here turns "nobody connected yet" into a
+    // misleading failure.
+    let wait_seconds = flag(args, "--wait").unwrap_or(600) as u64;
+    eprintln!("[{port}] listening; waiting up to {wait_seconds}s for the controller's handshake");
+    if !wait_direct(&connection, Duration::from_secs(wait_seconds)) {
+        eprintln!("[{port}] no handshake within {wait_seconds}s");
         std::process::exit(3);
     }
     eprintln!("[{port}] direct path established");
