@@ -74,6 +74,24 @@ let report = hub.fan_out(&["test-a".into(), "test-b".into()], &build, Duration::
   (task 19-A), not here.
 - One request in flight per peer. Concurrency is across peers.
 
+## Real-link acceptance (run this before trusting the matrix)
+
+`examples/fleet_pair.rs` is a three-role harness that exercises the real engine (UDP, handshake,
+encryption) instead of an in-memory pipe:
+
+```bash
+cargo build --release --example fleet_pair -p nearlink-fleet
+target/release/examples/fleet_pair host   --port 41000 --policy '{"sys":{}}' &
+target/release/examples/fleet_pair silent --port 41001 &          # handshake, then never answers
+target/release/examples/fleet_pair controller \
+    --peer lan=127.0.0.1:41000 --peer silent=127.0.0.1:41001 --peer ghost=127.0.0.1:41009
+```
+
+Expected (measured on this machine, 2026-11-20): `ok 1 / timeout 1 / unreachable 1` — the live
+peer answers `sys.info`, the silent peer times out at the deadline, the empty address is
+unreachable, and none of the three hides the others. Engine log shows the path opening in
+~3 ms; the matrix is what you are checking, not the latency.
+
 ## Rollouts (canary → waves)
 
 `Rollout` runs a `Plan` through a `Deployer` (the product supplies signing, swapping and
