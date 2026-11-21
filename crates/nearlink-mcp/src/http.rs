@@ -19,8 +19,42 @@ const MAX_BODY: usize = 64 * 1024;
 
 /// Serves the API until the process is stopped. Blocks.
 pub fn serve(port: u16) -> std::io::Result<()> {
-    let addr = format!("{}:{}", crate::LISTEN_ADDR, port);
-    let listener = TcpListener::bind(&addr)?;
+    let (listener, port) = bind_local(port, 1)?;
+    serve_on(listener)
+}
+
+/// Bind the first free loopback port at or after `first`.
+///
+/// A client that starts this surface inside its own process cannot fail to start because a
+/// second instance, or an unrelated program, already holds the default port. Only `AddrInUse`
+/// is retried: a permission or address error means the policy is broken, not that the port is
+/// taken, and retrying it would hide the real fault.
+pub fn bind_local(first: u16, attempts: u16) -> std::io::Result<(TcpListener, u16)> {
+    let mut last = None;
+    for offset in 0..attempts.max(1) {
+        let port = first.saturating_add(offset);
+        match TcpListener::bind(format!("{}:{}", crate::LISTEN_ADDR, port)) {
+            // Report the port actually bound: with port 0 the OS chooses it.
+            Ok(listener) => {
+                let bound = listener.local_addr()?.port();
+                return Ok((listener, bound));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free loopback port")
+    }))
+}
+
+/// Serve on an already-bound listener.
+///
+/// The caller binds (and may retry on a busy port) and then hands the listener over, so there
+/// is no window in which the chosen port could be taken between probing and listening.
+pub fn serve_on(listener: TcpListener) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    let port = addr.port();
     eprintln!("nearlink-mcp: listening on http://{addr} (loopback only)");
     for stream in listener.incoming() {
         match stream {
@@ -417,5 +451,46 @@ mod local_only_tests {
         assert!(loopback_origin("http://localhost:9876", 9876));
         assert!(!loopback_origin("https://localhost:9876", 9876));
         assert!(!loopback_origin("http://evil.example:9876", 9876));
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::{bind_local, serve_on};
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    #[test]
+    fn a_busy_port_moves_to_the_next_free_one() {
+        let (first, port) = bind_local(0, 1).expect("ephemeral port");
+        let (second, next) = bind_local(port, 10).expect("next free port");
+        assert_ne!(port, next, "the busy port must not be reused");
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_single_attempt_reports_a_busy_port() {
+        let (held, port) = bind_local(0, 1).expect("ephemeral port");
+        let error = bind_local(port, 1).err().expect("busy port must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        drop(held);
+    }
+
+    #[test]
+    fn serve_on_answers_the_manifest_for_a_local_caller() {
+        let (listener, port) = bind_local(0, 1).expect("ephemeral port");
+        std::thread::spawn(move || serve_on(listener));
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let request = format!(
+            "GET /agent-manifest.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("I am NearLink."));
     }
 }
