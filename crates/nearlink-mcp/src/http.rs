@@ -26,7 +26,7 @@ pub fn serve(port: u16) -> std::io::Result<()> {
         match stream {
             Ok(stream) => {
                 std::thread::spawn(move || {
-                    if let Err(e) = handle(stream) {
+                    if let Err(e) = handle(stream, port) {
                         eprintln!("nearlink-mcp: request failed: {e}");
                     }
                 });
@@ -41,13 +41,22 @@ struct Request {
     method: String,
     path: String,
     body: String,
+    headers: Vec<(String, String)>,
 }
 
-fn handle(mut stream: TcpStream) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, port: u16) -> std::io::Result<()> {
     let req = match read_request(&mut stream)? {
         Some(r) => r,
         None => return respond(&mut stream, 400, "text/plain", "malformed request"),
     };
+
+    // Loopback binding alone does not stop a web page the user happens to have open: the
+    // browser will happily POST to 127.0.0.1, and DNS rebinding can make the Host header lie.
+    // Every request must therefore prove it was addressed to this loopback port, and a
+    // browser request must not be cross-site. See task 23 P0-1.
+    if let Err(reason) = local_only(&req.headers, port) {
+        return respond(&mut stream, 403, "text/plain", &reason);
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1/diagnosis") => {
@@ -151,6 +160,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     }
 
     let mut content_length = 0usize;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -161,9 +171,11 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
+            let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+                content_length = value.parse().unwrap_or(0);
             }
+            headers.push((name.trim().to_ascii_lowercase(), value.to_string()));
         }
     }
 
@@ -177,7 +189,89 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         body = String::from_utf8_lossy(&buf).into_owned();
     }
 
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request {
+        method,
+        path,
+        body,
+        headers,
+    }))
+}
+
+/// Accept only requests addressed to this loopback port, from a non-cross-site context.
+///
+/// Binding `127.0.0.1` alone does not stop a page the user has open: the browser will send a
+/// `fetch` to a loopback port, and DNS rebinding can make `Host` name an attacker's domain.
+/// Requiring `Host` to name loopback, and rejecting a foreign `Origin` or a `cross-site`
+/// `Sec-Fetch-Site`, closes both routes. `curl` and other local programs send no `Origin`
+/// and are unaffected.
+fn local_only(headers: &[(String, String)], port: u16) -> Result<(), String> {
+    let header = |name: &str| -> Option<&str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+
+    let Some(host) = header("host") else {
+        return Err("missing Host header".into());
+    };
+    if !loopback_authority(host, port) {
+        return Err(format!("Host {host:?} is not this loopback port"));
+    }
+
+    if let Some(origin) = header("origin") {
+        if !loopback_origin(origin, port) {
+            return Err(format!("cross-origin request rejected: Origin {origin:?}"));
+        }
+    }
+
+    if header("sec-fetch-site") == Some("cross-site") {
+        return Err("cross-site request rejected".into());
+    }
+    Ok(())
+}
+
+/// Split a `Host`-style authority into host and optional port, including `[::1]:9876`.
+fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let authority = authority.trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(port) => Some(port.parse().ok()?),
+            None if tail.is_empty() => None,
+            None => return None,
+        };
+        return Some((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => Some((host, Some(port.parse().ok()?))),
+        None => Some((authority, None)),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn loopback_authority(authority: &str, port: u16) -> bool {
+    match split_authority(authority) {
+        Some((host, Some(requested))) => is_loopback_host(host) && requested == port,
+        Some((host, None)) => is_loopback_host(host),
+        None => false,
+    }
+}
+
+fn loopback_origin(origin: &str, port: u16) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    matches!(split_authority(rest), Some((host, Some(requested))) if is_loopback_host(host) && requested == port)
 }
 
 fn handle_action(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
@@ -268,5 +362,60 @@ mod tests {
         // The manifest is how a model discovers the API at all; gating it would make discovery
         // impossible. Asserted structurally by checking the routing table's intent.
         assert!(crate::manifest::AGENT_MANIFEST.contains("diagnose_network"));
+    }
+}
+
+#[cfg(test)]
+mod local_only_tests {
+    use super::{local_only, loopback_authority, loopback_origin};
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn accepts_a_local_program_without_origin() {
+        assert!(local_only(&headers(&[("host", "127.0.0.1:9876")]), 9876).is_ok());
+        assert!(local_only(&headers(&[("host", "localhost:9876")]), 9876).is_ok());
+        assert!(local_only(&headers(&[("host", "[::1]:9876")]), 9876).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_missing_or_foreign_host() {
+        assert!(local_only(&headers(&[]), 9876).is_err());
+        assert!(local_only(&headers(&[("host", "evil.example:9876")]), 9876).is_err());
+        assert!(local_only(&headers(&[("host", "127.0.0.1:80")]), 9876).is_err());
+    }
+
+    #[test]
+    fn rejects_a_cross_origin_page() {
+        let foreign = headers(&[("host", "127.0.0.1:9876"), ("origin", "https://evil.example")]);
+        assert!(local_only(&foreign, 9876).is_err());
+        let other_port = headers(&[("host", "127.0.0.1:9876"), ("origin", "http://127.0.0.1:9877")]);
+        assert!(local_only(&other_port, 9876).is_err());
+    }
+
+    #[test]
+    fn accepts_a_same_origin_page() {
+        let same = headers(&[("host", "127.0.0.1:9876"), ("origin", "http://127.0.0.1:9876")]);
+        assert!(local_only(&same, 9876).is_ok());
+    }
+
+    #[test]
+    fn rejects_cross_site_fetch_metadata() {
+        let cross_site = headers(&[("host", "127.0.0.1:9876"), ("sec-fetch-site", "cross-site")]);
+        assert!(local_only(&cross_site, 9876).is_err());
+    }
+
+    #[test]
+    fn authority_and_origin_helpers() {
+        assert!(loopback_authority("127.0.0.1:9876", 9876));
+        assert!(!loopback_authority("127.0.0.1:9876", 9877));
+        assert!(loopback_origin("http://localhost:9876", 9876));
+        assert!(!loopback_origin("https://localhost:9876", 9876));
+        assert!(!loopback_origin("http://evil.example:9876", 9876));
     }
 }

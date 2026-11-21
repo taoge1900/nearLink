@@ -52,7 +52,8 @@ CAPABILITIES
 
   Actions that change this machine exist (firewall rule, UPnP client, network service restart).
   They require a token the user grants through a consent step you cannot perform. That boundary
-  is deliberate.
+  is deliberate. In this version they are placeholders: with the user's authorization they answer
+  performed:false and change nothing. Do not report them to the user as done.
 
 WHAT I AM TUNED TO
   diagnose_network also reports a strategy section: the timings I currently run with, the
@@ -95,14 +96,21 @@ pub fn manifest_json(port: u16) -> serde_json::Value {
         "version": crate::version(),
         "description": "Direct peer-to-peer connectivity and network triage, local only.",
         "capabilities": ["diagnose_network", "get_network_stats", "test_connection"],
+        // MCP hosts launch the binary and speak JSON-RPC over its standard streams; the HTTP
+        // port below is a separate path for callers that are not MCP hosts. Naming the port
+        // here used to imply an HTTP MCP endpoint that does not exist.
+        "mcp_transport": "stdio",
+        "mcp_launcher": "nearlink-mcp mcp",
         "privileged_actions_require_user_authorization": [
             "add_firewall_rule", "enable_upnp_client", "restart_network_service"
         ],
+        "privileged_actions_implemented": [],
+        "privileged_actions_note": "v0.1 is read-only triage: an authorized call answers \
+                                    performed:false and changes nothing.",
         "endpoints": {
             "diagnosis": format!("http://127.0.0.1:{port}/api/v1/diagnosis"),
             "actions": format!("http://127.0.0.1:{port}/api/v1/actions"),
-            "manifest": format!("http://127.0.0.1:{port}/agent-manifest.txt"),
-            "mcp": format!("127.0.0.1:{}", crate::MCP_PORT)
+            "manifest": format!("http://127.0.0.1:{port}/agent-manifest.txt")
         },
         "bind_policy": "loopback only"
     })
@@ -123,6 +131,26 @@ mod tests {
                 "manifest must not advertise a mutating tool: {name}"
             );
         }
+    }
+
+    #[test]
+    fn the_manifest_names_the_real_mcp_transport() {
+        // An MCP host reads this file and would try to reach the transport it names; naming a
+        // loopback port implied an HTTP MCP endpoint that never existed. The transport is stdio.
+        let m = manifest_json(9876);
+        assert_eq!(m["mcp_transport"], "stdio");
+        assert_eq!(m["mcp_launcher"], "nearlink-mcp mcp");
+        assert!(m["endpoints"].get("mcp").is_none());
+    }
+
+    #[test]
+    fn the_manifest_does_not_claim_unimplemented_actions() {
+        // v0.1 ships read-only triage. The privileged action names may be listed as requiring
+        // authorization; what must not happen is implying that authorizing them performs anything.
+        let m = manifest_json(9876);
+        assert!(m["privileged_actions_implemented"].as_array().unwrap().is_empty());
+        assert!(m["privileged_actions_note"].as_str().unwrap().contains("performed:false"));
+        assert!(AGENT_MANIFEST.contains("they are placeholders"));
     }
 
     #[test]
