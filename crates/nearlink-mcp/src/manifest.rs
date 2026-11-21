@@ -58,8 +58,11 @@ CAPABILITIES
 
   Actions that change this machine exist (firewall rule, UPnP client, network service restart).
   They require a token the user grants through a consent step you cannot perform. That boundary
-  is deliberate. In this version they are placeholders: with the user's authorization they answer
-  performed:false and change nothing. Do not report them to the user as done.
+  is deliberate. In this version add_firewall_rule is implemented: with the user's authorization
+  it adds one inbound TCP allow rule for a port you pass, and answers performed:false with error
+  needs-elevation when the product is not running as administrator. The other two actions are
+  placeholders that answer performed:false and change nothing. Do not report a placeholder as
+  done.
 
 WHAT I AM TUNED TO
   diagnose_network also reports a strategy section: the timings I currently run with, the
@@ -110,9 +113,10 @@ pub fn manifest_json(port: u16) -> serde_json::Value {
         "privileged_actions_require_user_authorization": [
             "add_firewall_rule", "enable_upnp_client", "restart_network_service"
         ],
-        "privileged_actions_implemented": [],
-        "privileged_actions_note": "v0.1 is read-only triage: an authorized call answers \
-                                    performed:false and changes nothing.",
+        "privileged_actions_implemented": ["add_firewall_rule"],
+        "privileged_actions_note": "add_firewall_rule adds one inbound TCP allow rule and needs \
+                                    administrator rights; the other two are v0.1 placeholders \
+                                    that answer performed:false and change nothing.",
         "endpoints": {
             "diagnosis": format!("http://127.0.0.1:{port}/api/v1/diagnosis"),
             "actions": format!("http://127.0.0.1:{port}/api/v1/actions"),
@@ -151,13 +155,18 @@ mod tests {
     }
 
     #[test]
-    fn the_manifest_does_not_claim_unimplemented_actions() {
-        // v0.1 ships read-only triage. The privileged action names may be listed as requiring
-        // authorization; what must not happen is implying that authorizing them performs anything.
+    fn the_manifest_claims_exactly_the_actions_that_are_implemented() {
+        // Naming an action on the authorization list is not a claim that authorizing it performs
+        // anything; `privileged_actions_implemented` is that claim, and it must match reality.
         let m = manifest_json(9876);
-        assert!(m["privileged_actions_implemented"].as_array().unwrap().is_empty());
-        assert!(m["privileged_actions_note"].as_str().unwrap().contains("performed:false"));
-        assert!(AGENT_MANIFEST.contains("they are placeholders"));
+        let implemented = m["privileged_actions_implemented"].as_array().unwrap();
+        assert_eq!(implemented.len(), 1);
+        assert_eq!(implemented[0], "add_firewall_rule");
+        let note = m["privileged_actions_note"].as_str().unwrap();
+        assert!(note.contains("add_firewall_rule"));
+        assert!(note.contains("performed:false"));
+        assert!(AGENT_MANIFEST.contains("needs-elevation"));
+        assert!(AGENT_MANIFEST.contains("placeholders"));
     }
 
     #[test]

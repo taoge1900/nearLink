@@ -25,6 +25,7 @@
 
 #![deny(missing_docs)]
 
+pub mod actions;
 pub mod auth;
 pub mod diagnosis;
 pub mod http;

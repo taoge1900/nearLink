@@ -407,6 +407,24 @@ fn handle_action(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
         );
     }
 
+    if action == "add_firewall_rule" {
+        let name = parsed
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("nearDesk agent");
+        let port = parsed.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let rule = match crate::actions::validate_firewall_rule(name, port) {
+            Ok(rule) => rule,
+            Err(message) => return respond(stream, 400, "text/plain", &message),
+        };
+        let performed = crate::actions::add_firewall_rule(&rule);
+        let mut result = serde_json::to_value(&performed)
+            .unwrap_or_else(|_| serde_json::json!({ "performed": false }));
+        result["action"] = serde_json::Value::String(action);
+        return respond_json(stream, 200, &result);
+    }
+
+    // The remaining privileged actions are still placeholders, and the manifest says so.
     let result = serde_json::json!({
         "action": action,
         "performed": false,
