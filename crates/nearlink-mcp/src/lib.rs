@@ -30,6 +30,7 @@ pub mod diagnosis;
 pub mod http;
 pub mod manifest;
 pub mod mcp;
+pub mod try_connect;
 
 /// The loopback address every NearLink listener binds.
 ///

@@ -100,6 +100,7 @@ fn handle(mut stream: TcpStream, port: u16) -> std::io::Result<()> {
         ("POST", "/api/v1/actions") => handle_action(&mut stream, &req.body),
         ("POST", "/api/v1/strategy") => handle_strategy_write(&mut stream, &req.body),
         ("POST", "/api/v1/strategy/rollback") => handle_strategy_rollback(&mut stream, &req.body),
+        ("POST", "/api/v1/try-connect") => handle_try_connect(&mut stream, &req.body),
         ("GET", "/agent-manifest.txt") => {
             respond(&mut stream, 200, "text/plain; charset=utf-8", crate::manifest::AGENT_MANIFEST)
         }
@@ -308,6 +309,61 @@ fn loopback_origin(origin: &str, port: u16) -> bool {
     matches!(split_authority(rest), Some((host, Some(requested))) if is_loopback_host(host) && requested == port)
 }
 
+/// One real dial, described structurally. See `crate::try_connect` for the gate.
+fn handle_try_connect(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(error) => {
+            return respond(stream, 400, "text/plain", &format!("invalid JSON body: {error}"));
+        }
+    };
+    let peer = parsed.get("peer").and_then(|v| v.as_str()).unwrap_or_default();
+    if peer.is_empty() {
+        return respond(stream, 400, "text/plain", "missing field: peer");
+    }
+    let Some(addrs) = parsed.get("addrs").and_then(|v| v.as_array()) else {
+        return respond(
+            stream,
+            400,
+            "text/plain",
+            "missing field: addrs (an array of host:port candidates)",
+        );
+    };
+    let mut candidates = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let Some(text) = addr.as_str() else {
+            return respond(stream, 400, "text/plain", "addrs must be strings");
+        };
+        match text.parse::<std::net::SocketAddr>() {
+            Ok(addr) => candidates.push(addr),
+            Err(error) => {
+                return respond(
+                    stream,
+                    400,
+                    "text/plain",
+                    &format!("invalid address {text:?}: {error}"),
+                );
+            }
+        }
+    }
+    let timeout = parsed
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(std::time::Duration::from_millis);
+    match crate::try_connect::try_connect(peer, &candidates, timeout) {
+        Ok(outcome) => respond_json(stream, 200, &outcome),
+        Err(busy) => {
+            let body = serde_json::json!({
+                "ok": false,
+                "error_code": "busy",
+                "reason": busy.reason,
+                "retry_after_ms": busy.retry_after_ms,
+            });
+            respond_json(stream, 429, &body)
+        }
+    }
+}
+
 fn handle_action(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
     let parsed: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -375,6 +431,7 @@ fn respond(stream: &mut TcpStream, code: u16, content_type: &str, body: &str) ->
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         _ => "Error",
     };
     let response = format!(
@@ -474,6 +531,26 @@ mod serve_tests {
         let error = bind_local(port, 1).err().expect("busy port must fail");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         drop(held);
+    }
+
+    #[test]
+    fn try_connect_rejects_a_request_without_candidates() {
+        let (listener, port) = bind_local(0, 1).expect("ephemeral port");
+        std::thread::spawn(move || serve_on(listener));
+        let body = "{\"peer\":\"some-peer\"}";
+        let request = format!(
+            "POST /api/v1/try-connect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("read");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("missing field: addrs"), "{response}");
     }
 
     #[test]

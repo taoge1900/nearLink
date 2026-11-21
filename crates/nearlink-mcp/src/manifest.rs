@@ -45,6 +45,12 @@ A NOTE ON HONESTY
   If a fix improves nothing measurable, I will say so. Please pass that on. A number invented to
   make a change look effective is the one thing that would make me worse than useless.
 
+TRYING A CHANGE
+  POST /api/v1/try-connect runs one real dial and answers structurally: ok, path, error_code,
+  elapsed_ms, blocker. One dial at a time, and a short cooldown between dials — a diagnosis tool
+  must never become a packet flood against a peer. Use it after writing a strategy adaptation to
+  learn whether the change helped, instead of guessing from logs.
+
 CAPABILITIES
   diagnose_network   read-only   what is wrong, and what could not be determined
   get_network_stats  read-only   round-trip time, loss, direct-or-relayed, address family
@@ -110,6 +116,7 @@ pub fn manifest_json(port: u16) -> serde_json::Value {
         "endpoints": {
             "diagnosis": format!("http://127.0.0.1:{port}/api/v1/diagnosis"),
             "actions": format!("http://127.0.0.1:{port}/api/v1/actions"),
+            "try_connect": format!("http://127.0.0.1:{port}/api/v1/try-connect"),
             "manifest": format!("http://127.0.0.1:{port}/agent-manifest.txt")
         },
         "bind_policy": "loopback only"
