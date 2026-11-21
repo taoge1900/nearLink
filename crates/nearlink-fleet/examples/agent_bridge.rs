@@ -235,14 +235,12 @@ fn serve(args: &[String]) -> Result<(), String> {
     loop {
         let connection = listen_retry(port)?;
         eprintln!("[{port}] listening");
-        let deadline = Instant::now() + Duration::from_secs(7200);
         let mut last_rx = Instant::now();
         let mut announced = false;
 
+        // No overall deadline: a bridge that stops listening on its own is indistinguishable
+        // from a broken link, and the peer has no way to tell the difference either.
         loop {
-            if Instant::now() >= deadline {
-                return Err("no peer connected within 2 hours".into());
-            }
             match connection.state() {
                 LinkState::Direct if !announced => {
                     eprintln!("[{port}] direct path established");

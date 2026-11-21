@@ -813,6 +813,57 @@ pub struct Connection {
     initial_done: Arc<AtomicBool>,
 }
 
+/// A handle to one authenticated session. It never follows reconnects or peer changes.
+/// Reliable streams must be rebuilt when `Connection::is_current_session` becomes false.
+#[derive(Clone)]
+pub struct Session {
+    link: Arc<Mutex<nearlink_engine::Link>>,
+    last_read: Arc<AtomicU64>,
+    peer: [u8; 32],
+    local: SocketAddr,
+}
+
+impl Session {
+    /// The public device key authenticated by this exact handshake.
+    pub fn peer_identity(&self) -> [u8; 32] { self.peer }
+    /// The local socket address captured when this session was established.
+    pub fn local_addr(&self) -> SocketAddr { self.local }
+    /// Sends an encrypted datagram on this session only.
+    pub fn send(&self, bytes: &[u8]) -> Result<(), String> {
+        self.link.lock().map_err(|_| "session lock poisoned".to_owned())?
+            .send(bytes).map_err(|e| e.to_string())
+    }
+    /// Receives a datagram and marks the application as actively servicing the session.
+    pub fn recv(&self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        self.last_read.store(Connection::now_ms(), Ordering::Relaxed);
+        self.link.lock().map_err(|_| "session lock poisoned".to_owned())?
+            .recv(timeout).map_err(|e| e.to_string())
+    }
+    /// Measurements for this session, without following a newer connection.
+    pub fn metrics(&self) -> LinkMetrics {
+        self.link.lock().map(|link| {
+            let m = link.metrics();
+            LinkMetrics { rtt_ms: m.rtt_ms, is_ipv6: m.is_ipv6, sent: m.sent, received: m.received, rejected: m.rejected }
+        }).unwrap_or_default()
+    }
+}
+
+impl Connection {
+    /// Snapshots the current authenticated session without transferring ownership of the listener.
+    pub fn session(&self) -> Result<Session, Error> {
+        let guard = self.link.lock().map_err(|_| Error::NotConnected)?;
+        let link = guard.as_ref().ok_or(Error::NotConnected)?;
+        let inner = link.lock().map_err(|_| Error::NotConnected)?;
+        Ok(Session { link: link.clone(), last_read: self.last_app_read_ms.clone(),
+            peer: inner.peer_identity(), local: inner.local_addr() })
+    }
+    /// True only for the exact session object; a reconnect to the same key is a new session.
+    pub fn is_current_session(&self, session: &Session) -> bool {
+        self.link.lock().ok().and_then(|link| link.as_ref().map(|link| Arc::ptr_eq(link, &session.link)))
+            .unwrap_or(false)
+    }
+}
+
 impl Connection {
     /// Starts establishing a link to `peer` at one of `candidates`.
     ///
@@ -2056,6 +2107,38 @@ impl Connection {
         };
         let link = link.lock().unwrap();
         link.recv(timeout).map_err(|_| Error::NotConnected)
+    }
+
+    /// Sends only while the current authenticated link still belongs to `expected`.
+    ///
+    /// Authorization and send share the link lock: a reconnect cannot redirect a response
+    /// containing files or command output to a different device between a check and a send.
+    pub fn send_to_identity(&self, expected: &[u8; 32], data: &[u8]) -> Result<(), Error> {
+        let guard = self.link.lock().map_err(|_| Error::NotConnected)?;
+        let Some(link) = guard.as_ref() else { return Err(Error::NotConnected) };
+        let link = link.lock().map_err(|_| Error::NotConnected)?;
+        if &link.peer_identity() != expected {
+            return Err(Error::IdentityMismatch);
+        }
+        link.send(data).map_err(|e| match e {
+            nearlink_engine::LinkError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput => Error::PayloadTooLarge,
+            _ => Error::NotConnected,
+        })
+    }
+
+    /// Receives a packet together with the device key authenticated by the same link.
+    ///
+    /// Reading `peer_identity()` separately is insufficient for authorization: the listener
+    /// may accept another peer between that read and `recv`. Both are captured under one lock.
+    pub fn recv_authenticated(&self, timeout: Duration) -> Result<Option<([u8; 32], Vec<u8>)>, Error> {
+        self.last_app_read_ms.store(Self::now_ms(), Ordering::Relaxed);
+        let guard = self.link.lock().map_err(|_| Error::NotConnected)?;
+        let Some(link) = guard.as_ref() else { return Err(Error::NotConnected) };
+        let link = link.lock().map_err(|_| Error::NotConnected)?;
+        let peer = link.peer_identity();
+        link.recv(timeout)
+            .map(|packet| packet.map(|data| (peer, data)))
+            .map_err(|_| Error::NotConnected)
     }
 
     /// How long since anything belonging to this session arrived.

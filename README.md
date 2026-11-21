@@ -13,9 +13,9 @@
 > ⚠️ **Download only from the official GitHub Releases page.** Builds published anywhere else
 > are not ours and cannot be vouched for.
 
-When your AI Agent's remote connection to a local machine is unstable, slow, or refuses to
-connect at all, **NearLink fixes the network path and achieves a stable direct link** — instead
-of routing your traffic through someone else's server.
+NearLink attempts direct connections for applications and AI agents, diagnoses failures, and
+records which techniques work in a given environment. Reachability and stability must be measured
+on the actual endpoint pair; the engine cannot guarantee a path through every network.
 
 NearLink is a peer-to-peer connectivity engine built for the networks people actually have:
 carrier firewalls, CGNAT, routers that half-support IPv6, offices with locked-down egress. It is
@@ -33,12 +33,15 @@ NearLink is the connection layer underneath [NearDesk](https://github.com/taoge1
 is the dirtiest, least controllable part of any remote-access product — so it gets isolated
 behind a small API and made reusable.
 
-It is a **daemon plus an SDK**, not a library you link blindly:
+The workspace contains an engine, an SDK, signaling, strategy and composition components, and
+local Agent tools. The product boundary remains two clients plus one signaling server; these
+libraries do not imply a fourth required daemon on the user's machine.
 
-- a local service that owns the punch attempts, candidate races and path migration
-- an API that says `Connect(peerId)` and reports state; nothing else
-- a plugin surface so that *new punching techniques can be added, downloaded, or retired*
-  without shipping a new build of the host application
+The SDK owns candidate attempts, link state and recovery. Its plugin surface supports composing
+connection techniques. **Current integration gap:** nearDesk's `nearlink_transport` calls the
+engine's `Link` directly, so the SDK's strategy and record path is not yet the client's connection
+path. Product wiring is tracked in task 23; see the
+[architecture review](../nearDesk/docs/architecture-review-2026-10-08.md).
 
 It does **not** care what flows through the link — screen pixels, an agent's tool-call log, an
 SSH session, a file. It builds the fastest, most stable pipe it can between A and B, and gets out
@@ -48,19 +51,20 @@ of the way.
 
 - **Not a VPN or a virtual network.** There is no address space to manage and no routes to
   configure. You ask for a link to a peer; you get a link to that peer.
-- **Not a relay-by-default service.** Relaying exists as a floor, not as the business model. A
-  relayed link is a degraded result that NearLink reports honestly.
+- **No relay service or relay fallback.** The product policy is signaling plus direct traffic;
+  a failed direct attempt must be reported as a failure. The inherited nearDesk relay paths still
+  require removal or enforcement of this policy; their presence is an implementation gap, not
+  permission to relax the product requirement.
 - **Not a replacement for the internet.** NearLink cannot create bandwidth or lower the physical
   round-trip time, and it will not modify your router, your optical modem, or your system
   routing to work around a policy an administrator set deliberately.
 
 ## Everything is a plugin
 
-Every technique for connecting two peers is a plugin, and **nothing is built in** — including the
-UDP punch the product runs on today, which registers through the same path a third-party plugin
-does. That is a deliberate constraint rather than tidiness: a built-in path is one the plugin
-system never exercises, so the first time the system breaks is when a user installs their first
-community plugin.
+Within the SDK's technique registry, UDP punching is registered through the same plugin path as
+other techniques. This exercises composition and removal for the default techniques too.
+It does not describe every caller of the engine: nearDesk's direct `Link` integration is the
+exception described above and still needs to be connected to that strategy path.
 
 The reason is not architectural fashion. Network conditions are a fragmented jungle — carriers
 change policy, optical modems get new firmware, a campus firewall that passed traffic last term

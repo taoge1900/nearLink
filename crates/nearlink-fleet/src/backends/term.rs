@@ -14,15 +14,17 @@
 //!
 //! ## Timeouts kill, and output is drained while capping
 //!
-//! A child that outlives its deadline is killed. On Windows `kill` calls `TerminateProcess` on
-//! the direct child only: a command that spawned a grandchild (`cmd /C ping` leaves `ping.exe`
-//! running) keeps the inherited output pipes open, so the drain threads stay alive until the
-//! grandchild exits and the response arrives after the deadline. Fixing that needs a job
-//! object; stating it is what this comment can do without a Windows-specific dependency.
+//! Every command runs in an owned process group (Unix) or Job Object (Windows). On timeout,
+//! the whole tree is terminated before draining stdout/stderr. Descendants are also stopped
+//! after the direct child exits, so a detached process cannot retain an output pipe forever.
 //!
 //! Both pipes are read by drain threads that keep reading after the cap is reached: stopping
 //! the read would block a chatty child on a full pipe and turn "output was too long" into "the
 //! command hung".
+
+#[path = "process_tree.rs"]
+mod process_tree;
+use process_tree::ProcessTree;
 
 use crate::backend::unsupported_op;
 use crate::grants::TermConfig;
@@ -51,10 +53,7 @@ impl TermBackend {
                 .map_err(|e| format!("term cwd root {} is unusable: {e}", root.display()))?;
             cwd_roots.push(canonical);
         }
-        Ok(Self {
-            config,
-            cwd_roots,
-        })
+        Ok(Self { config, cwd_roots })
     }
 
     fn allowed(&self, program: &str) -> bool {
@@ -85,7 +84,11 @@ impl TermBackend {
                 RemoteError::new(code::IO, format!("{}: {e}", path.display()))
             }
         })?;
-        if !self.cwd_roots.iter().any(|root| canonical.starts_with(root)) {
+        if !self
+            .cwd_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
             return Err(RemoteError::new(
                 code::FORBIDDEN,
                 format!(
@@ -98,10 +101,9 @@ impl TermBackend {
     }
 
     fn exec(&self, args: &Value) -> Result<Value, RemoteError> {
-        let program = args
-            .get("program")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RemoteError::new(code::BAD_ARGS, "expected {\"program\": \"<name>\"}"))?;
+        let program = args.get("program").and_then(Value::as_str).ok_or_else(|| {
+            RemoteError::new(code::BAD_ARGS, "expected {\"program\": \"<name>\"}")
+        })?;
         if !self.allowed(program) {
             return Err(RemoteError::new(
                 code::FORBIDDEN,
@@ -136,13 +138,29 @@ impl TermBackend {
         if let Some(cwd) = &cwd {
             command.current_dir(cwd);
         }
-        let mut child = command.spawn().map_err(|e| {
-            RemoteError::new(code::IO, format!("could not start {program:?}: {e}"))
-        })?;
+        let mut tree = ProcessTree::prepare(&mut command)
+            .map_err(|e| RemoteError::new(code::IO, format!("command isolation: {e}")))?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| RemoteError::new(code::IO, format!("could not start {program:?}: {e}")))?;
 
+        if let Err(error) = tree.attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RemoteError::new(
+                code::IO,
+                format!("command isolation: {error}"),
+            ));
+        }
         let cap = self.config.max_output_bytes;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RemoteError::new(code::IO, "stdout pipe missing"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RemoteError::new(code::IO, "stderr pipe missing"))?;
         let stdout_handle = std::thread::spawn(move || drain_capped(stdout, cap));
         let stderr_handle = std::thread::spawn(move || drain_capped(stderr, cap));
 
@@ -153,13 +171,18 @@ impl TermBackend {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {}
                 Err(e) => {
+                    let _ = tree.terminate();
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(RemoteError::new(code::IO, format!("waiting on child failed: {e}")));
+                    return Err(RemoteError::new(
+                        code::IO,
+                        format!("waiting on child failed: {e}"),
+                    ));
                 }
             }
             if Instant::now() >= deadline {
                 timed_out = true;
+                let _ = tree.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -167,6 +190,8 @@ impl TermBackend {
             std::thread::sleep(Duration::from_millis(20));
         };
 
+        tree.terminate()
+            .map_err(|e| RemoteError::new(code::IO, format!("stopping command tree: {e}")))?;
         let (stdout_bytes, stdout_total) = stdout_handle.join().unwrap_or_default();
         let (stderr_bytes, stderr_total) = stderr_handle.join().unwrap_or_default();
 
@@ -277,16 +302,16 @@ mod tests {
         let backend = backend(Vec::new(), 1024);
         let dir = std::env::temp_dir();
         let err = backend
-            .handle("exec", &json!({ "program": "echo", "cwd": dir.to_string_lossy() }))
+            .handle(
+                "exec",
+                &json!({ "program": "echo", "cwd": dir.to_string_lossy() }),
+            )
             .unwrap_err();
         assert_eq!(err.code, code::FORBIDDEN);
     }
 
     #[test]
     fn a_long_running_program_is_killed_at_the_deadline() {
-        // The program must not spawn a grandchild: `kill` reaches the direct child, so a
-        // grandchild holding the output pipe keeps the drain threads alive past the deadline
-        // (see the module docs). PowerShell sleeps in-process; `cmd /C ping` does not.
         #[cfg(windows)]
         let (program, argv) = (
             "powershell",
@@ -308,6 +333,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result["timed_out"], true);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_descendant_holding_output_pipes_does_not_defeat_the_deadline() {
+        #[cfg(windows)]
+        let (program, argv) = ("cmd.exe", vec!["/D", "/C", "ping -n 30 127.0.0.1"]);
+        #[cfg(unix)]
+        let (program, argv) = ("/bin/sh", vec!["-c", "sleep 30 & wait"]);
+        let backend = backend(vec![program.into()], 4096);
+        let started = Instant::now();
+        let result = backend
+            .handle(
+                "exec",
+                &json!({"program":program,"args":argv,"timeout_ms":300}),
+            )
+            .unwrap();
+        assert_eq!(result["timed_out"], true);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_exit_also_reaps_pipe_holding_descendants() {
+        let backend = backend(vec!["/bin/sh".into()], 4096);
+        let started = Instant::now();
+        let result = backend
+            .handle(
+                "exec",
+                &json!({"program":"/bin/sh","args":["-c","sleep 30 & exit 0"],"timeout_ms":1000}),
+            )
+            .unwrap();
+        assert_eq!(result["exit_code"], 0);
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 

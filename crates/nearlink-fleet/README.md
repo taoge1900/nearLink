@@ -4,7 +4,10 @@ One agent driving many machines over NearLink direct links. First slice of
 [requirement 08](../../../需求/需求08-一对多Agent远程操作.md); tracked as
 [task 29](../../../任务/任务29-机群扇出执行层.md).
 
-**Status: S1–S3 implemented and tested (57 tests); not yet wired to a real link (S4).**
+**Status: S1–S3 plus an authenticated Agent/runtime adapter are implemented.**
+The S4 harness exercises real signalling and encrypted links on loopback. Cross-machine
+Windows/mobile-network acceptance remains pending. NearDesk now embeds the product adapter in
+`nearDesk/libs/neardesk-agent`, with `--agent` CLI/user-process hooks and verified resumable downloads.
 No daemon, no relay, no AI on the remote side.
 
 ## The shape
@@ -112,13 +115,15 @@ listed in `not_attempted`, so "we stopped" is never confused with "we never got 
 
 ## Next (S4)
 
-Wire the real `nearlink_sdk::Connection` (`impl Datagram` is already provided) into a host loop
-with identity and signalling, then run the two-machine acceptance: fan out to two peers, pull
-one machine's network cable, and check that its row says `timeout` while the other stays `ok`.
+The authenticated host loop and Agent adapter are available below. Next run the Windows
+two-machine acceptance: fan out to two peers, disconnect one, and verify that its row reports
+`timeout` or `unreachable` while the other stays `ok`. The NearDesk product adapter now implements
+client hooks and whole-file transfer. Native client packaging and field-network recovery still
+require Windows/two-machine acceptance; loopback is not that evidence.
 
-**Known gap in this slice:** one executor has one policy, so every peer that can reach the link
-gets the same grants. Per-peer authorization (peer identity → policy) is S4 work, not a design
-decision — requirement 08 does not relax the authorization equation.
+The embedding path uses `AuthorizedExecutor`: each paired controller key owns its own policy
+and retry cache. The SDK captures the sender key with each packet and pins replies to that
+key. The older `fleet_pair` address-only harness is for transport diagnostics, not deployment.
 
 ## Red lines
 
@@ -127,3 +132,80 @@ decision — requirement 08 does not relax the authorization equation.
   refused by a runtime check.
 - Destructive capabilities are off by default.
 - No relay, no new always-on service, no public port.
+
+## Agent adapter and authenticated host loop
+
+`agent::Agent` exposes MCP over stdio: `fleet_peers`, `fleet_snapshot`, `fleet_exec`,
+`fleet_list_dir`, `fleet_file_stat`, and `fleet_read_file`. Every call names its target devices;
+commands run on those devices. A nonzero command exit is reported as `command_failed`, even
+when the transport succeeded. A transport timeout does not prove a command stopped: inspect
+remote state before repeating an operation with side effects.
+
+`runtime::ControllerConfig` connects lazily through the existing signalling service and checks
+an independently paired device public key. `runtime::HostConfig` builds separate grants for
+each controller key. An unknown controller cannot invoke any backend or reuse another
+controller's cached answers. Identity is captured atomically with receive and checked atomically
+with send, including when a peer reconnects while a command runs.
+
+The executable below is an **embedding/acceptance harness**, not a newly installed daemon or a
+completed NearDesk UI integration. It requires no model on the remote machine:
+
+```bash
+cargo build -p nearlink-fleet --example fleet_agent
+fleet_agent identity-new controller.pk8  # prints only the public key; refuses overwrite
+fleet_agent identity-new laptop.pk8
+fleet_agent host laptop.json             # run on the remote host for an acceptance session
+fleet_agent mcp controller.json          # launched locally by an MCP-compatible Agent
+```
+
+Store private identity files in the user's protected operational-data directory, outside Git.
+Pair public keys explicitly; discovering a device ID is not authorization. Existing identities
+can be inspected with `fleet_agent identity-show <private.pk8>` (public output only).
+
+Example controller configuration (replace the example signalling address and public key):
+
+```json
+{
+  "local_id": "desktop",
+  "identity_file": "controller.pk8",
+  "signaling_server": "127.0.0.1:21120",
+  "peers": {
+    "field-laptop": {"peer_id": "laptop", "public_key": "<paired laptop public key, 64 hex characters>"}
+  }
+}
+```
+
+Example host configuration, initially granting only system facts and reads of an existing log
+folder. Terminal access requires a separately reviewed `term` policy with explicit program and
+working-directory allowlists; it is not enabled by connecting the Agent:
+
+```json
+{
+  "local_id": "laptop",
+  "identity_file": "laptop.pk8",
+  "signaling_server": "127.0.0.1:21120",
+  "controllers": {
+    "<paired controller public key, 64 hex characters>": {
+      "sys": {},
+      "fs": {"roots": ["D:/field-logs"], "max_read_bytes": 32768}
+    }
+  }
+}
+```
+
+`fleet_read_file` returns bounded text (at most 32 KiB), explicitly retaining truncation and
+non-UTF-8 indicators. It is useful for collector summaries and targeted log excerpts. Whole
+log archives use the product adapter’s `fleet_download_file` and `fleet_collect_logs` tools.
+Those reuse NearDesk’s existing reliable stream instead of the small-RPC retry mechanism. Native USB/serial/flash tools are not
+advertised. On a field laptop, a separately authorized local collection program can use its
+existing board SSH connection and write a summary into the granted log folder.
+
+The local test `agent_loopback` runs a collector through the Agent interface, reads its output
+back through the authenticated link, rejects a path outside the granted directory, and checks
+that a missing device does not hide the working device. It isolates network records from the
+product data directory. Passing it is not a Windows laptop or physical-board acceptance.
+
+Terminal commands now run in an owned Unix process group or a Windows kill-on-close Job.
+Windows children start suspended and are assigned to the Job before execution. Both timeout
+and parent exit terminate descendants before output draining. Native Win11 acceptance is still
+required; a killed host command never proves that a hardware operation itself has stopped.
