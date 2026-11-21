@@ -75,46 +75,96 @@ fn wait_direct(connection: &Connection, timeout: Duration) -> bool {
     false
 }
 
+fn load_policy(args: &[String]) -> Policy {
+    // A file is the only quoting-proof form: a shell that eats the quotes turns
+    // `{"sys":{}}` into `{sys:{}}`, which panics on the first packet and looks exactly like a
+    // link failure from the controller's side.
+    if let Some(path) = text_flag(args, "--policy-file") {
+        return Policy::from_file(&path).unwrap_or_else(|e| panic!("policy file: {e}"));
+    }
+    let text = text_flag(args, "--policy").unwrap_or_else(|| r#"{"sys":{}}"#.to_string());
+    Policy::from_json_str(&text).unwrap_or_else(|e| {
+        panic!("policy: {e} (if this came from a .cmd/.bat, the shell ate the quotes; use --policy-file)")
+    })
+}
+
+fn listen_with_retry(port: u16) -> Connection {
+    // The previous session's socket is released when its `Connection` drops, but Windows can
+    // still hold the binding for a moment. Retrying is cheaper than failing a harness run.
+    let mut last = String::new();
+    for attempt in 0..20 {
+        match Connection::listen("controller", port, ConnectOptions::default()) {
+            Ok(connection) => return connection,
+            Err(e) => {
+                last = e.to_string();
+                if attempt < 19 {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    panic!("listen on {port}: {last}");
+}
+
 fn serve(args: &[String], port: u16, silent: bool) {
-    let connection = Connection::listen("controller", port, ConnectOptions::default())
-        .unwrap_or_else(|e| panic!("listen on {port}: {e}"));
+    let executor = Executor::new(Backends::from_policy(&load_policy(args)).expect("policy builds"));
     // Long by default: this is a manual harness and the other side may be a person reading a
     // message before typing a command. A short wait here turns "nobody connected yet" into a
     // misleading failure.
     let wait_seconds = flag(args, "--wait").unwrap_or(600) as u64;
-    eprintln!("[{port}] listening; waiting up to {wait_seconds}s for the controller's handshake");
-    if !wait_direct(&connection, Duration::from_secs(wait_seconds)) {
-        eprintln!("[{port}] no handshake within {wait_seconds}s");
-        std::process::exit(3);
-    }
-    eprintln!("[{port}] direct path established");
-
-    if silent {
-        // Read so the peer's keep-alives are answered and the link is not declared dead; never
-        // answer a request, which is what makes the controller's row a timeout.
-        loop {
-            let _ = connection.recv(Duration::from_millis(200));
-        }
-    }
-
-    let policy = text_flag(args, "--policy").unwrap_or_else(|| r#"{"sys":{}}"#.to_string());
-    let policy = Policy::from_json_str(&policy).unwrap_or_else(|e| panic!("policy: {e}"));
-    let executor = Executor::new(Backends::from_policy(&policy).expect("policy builds"));
+    let idle = Duration::from_secs(flag(args, "--idle").unwrap_or(30) as u64);
     eprintln!("[{port}] domains: {:?}", executor.domains());
 
+    // One `Connection` is one session: after the handshake the engine's listener has become a
+    // link, so a second controller is refused until this object is dropped and a new listen
+    // starts. A host that serves once and then looks healthy is exactly the failure that looks
+    // like a broken network from the other side.
     loop {
-        match connection.recv(Duration::from_millis(200)) {
-            Ok(Some(datagram)) => {
-                for reply in executor.handle(&datagram) {
-                    let _ = connection.send(&reply);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("[{port}] link lost: {e}");
-                std::process::exit(4);
+        let connection = listen_with_retry(port);
+        eprintln!("[{port}] listening; waiting up to {wait_seconds}s for a handshake");
+        if !wait_direct(&connection, Duration::from_secs(wait_seconds)) {
+            eprintln!("[{port}] no handshake within {wait_seconds}s");
+            std::process::exit(3);
+        }
+        eprintln!("[{port}] direct path established");
+
+        if silent {
+            // Read so the peer's keep-alives are answered and the link is not declared dead;
+            // never answer a request, which is what makes the controller's row a timeout.
+            loop {
+                let _ = connection.recv(Duration::from_millis(200));
             }
         }
+
+        let mut last_rx = Instant::now();
+        loop {
+            match connection.recv(Duration::from_millis(200)) {
+                Ok(Some(datagram)) => {
+                    last_rx = Instant::now();
+                    for reply in executor.handle(&datagram) {
+                        let _ = connection.send(&reply);
+                    }
+                }
+                // A dead controller cannot say goodbye: UDP has no FIN, so silence is the only
+                // signal. Without this the host would sit on the old session forever and the
+                // next controller would find a machine that looks alive and answers nothing.
+                Ok(None) if last_rx.elapsed() >= idle => {
+                    eprintln!("[{port}] session idle for {}s; accepting a new one", idle.as_secs());
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[{port}] link lost: {e}; accepting a new session");
+                    break;
+                }
+            }
+        }
+        // Dropping is not enough: the SDK's listener thread owns the socket and only notices a
+        // stop flag. Without this the port stays bound, the next `listen` fails, and the machine
+        // is a one-shot that looks perfectly healthy from the outside.
+        connection.stop();
+        std::thread::sleep(Duration::from_millis(200));
+        drop(connection);
     }
 }
 
