@@ -375,8 +375,19 @@ fn say_goodbye<D: nearlink_fleet::channel::Datagram>(channel: &Channel<D>) {
 
 fn log(args: &[String]) -> Result<(), String> {
     let mailbox = mailbox_path(args)?;
-    for message in read_mailbox(&mailbox) {
-        println!("{}", serde_json::to_string(&message).unwrap_or_default());
+    let after = flag(args, "--after").unwrap_or_default();
+    let messages = read_mailbox(&mailbox);
+    let start = if after.is_empty() {
+        0
+    } else {
+        messages
+            .iter()
+            .position(|message| message.id == after)
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    };
+    for message in &messages[start..] {
+        println!("{}", serde_json::to_string(message).unwrap_or_default());
     }
     Ok(())
 }
