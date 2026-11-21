@@ -39,18 +39,11 @@ pub struct Authorization {
 ///
 /// A user-scoped file rather than a registry key or a system service: an authorization the user
 /// cannot find is an authorization the user cannot revoke, and revocability is the point.
+///
+/// It sits in the same product directory as the strategy files, so a host (NearDesk) that embeds
+/// this surface exposes one data directory to the user, not two.
 pub fn store_path() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(std::env::temp_dir)
-    };
-    base.join("NearLink").join("authorization.json")
+    nearlink_strategy::data_dir().join("authorization.json")
 }
 
 impl Authorization {

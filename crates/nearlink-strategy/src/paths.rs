@@ -9,7 +9,7 @@
 //! registry key.
 //!
 //! ```text
-//! %APPDATA%\NearLink\
+//! %APPDATA%\<app name>\
 //!   authorization.json          consent, written by the adapter (interactive path only)
 //!   strategy\
 //!     layers\                   adaptation layers, applied in filename order
@@ -31,6 +31,27 @@ use std::path::PathBuf;
 
 /// Overrides the data directory. Used by tests, and by an operator who wants the files elsewhere.
 pub const DATA_DIR_ENV: &str = "NEARLINK_DATA_DIR";
+
+/// Names the product this library is embedded in, which decides the data directory's last
+/// component. A host that ships NearDesk sets it to NearDesk so the strategy files sit beside
+/// that product's own configuration instead of appearing as a second, unrelated program.
+pub const APP_NAME_ENV: &str = "NEARLINK_APP_NAME";
+
+/// The directory name when no host name is supplied: the standalone adapter's own identity.
+pub const DEFAULT_APP_NAME: &str = "NearLink";
+
+fn resolve_app_name(value: Option<&str>) -> String {
+    value
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(DEFAULT_APP_NAME)
+        .to_string()
+}
+
+/// The host product's name, from APP_NAME_ENV, defaulting to DEFAULT_APP_NAME.
+pub fn app_name() -> String {
+    resolve_app_name(std::env::var(APP_NAME_ENV).ok().as_deref())
+}
 
 /// The subdirectory of the strategy directory that holds the adaptation layers.
 pub const LAYERS_DIR_NAME: &str = "layers";
@@ -62,7 +83,7 @@ pub fn data_dir() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .unwrap_or_else(std::env::temp_dir)
     };
-    base.join("NearLink")
+    base.join(app_name())
 }
 
 /// Where the strategy layer's files live.
@@ -146,6 +167,13 @@ mod tests {
         assert_eq!(now.len(), 20, "fixed width is what makes text order equal time order: {now}");
         assert!(now.ends_with('Z'));
         assert_eq!(now.matches(':').count(), 2);
+    }
+
+    #[test]
+    fn the_app_name_decides_the_data_directory_without_a_host_override() {
+        assert_eq!(resolve_app_name(None), DEFAULT_APP_NAME);
+        assert_eq!(resolve_app_name(Some("   ")), DEFAULT_APP_NAME);
+        assert_eq!(resolve_app_name(Some(" NearDesk ")), "NearDesk");
     }
 
     #[test]

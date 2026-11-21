@@ -19,7 +19,7 @@ const MAX_BODY: usize = 64 * 1024;
 
 /// Serves the API until the process is stopped. Blocks.
 pub fn serve(port: u16) -> std::io::Result<()> {
-    let (listener, port) = bind_local(port, 1)?;
+    let (listener, _) = bind_local(port, 1)?;
     serve_on(listener)
 }
 

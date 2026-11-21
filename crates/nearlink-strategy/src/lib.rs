@@ -72,7 +72,8 @@ pub use nearlink_plugin_abi::{NetworkEnvironment, PluginId};
 pub use params::{ParamError, ParamPatch, StrategyParams};
 pub use write::{rollback_adaptation, rollback_composition, write_adaptation, WriteError, Written};
 pub use paths::{
-    composition_path, data_dir, is_expired, journal_path, layers_dir, now_iso8601, records_path,
+    app_name, composition_path, data_dir, is_expired, journal_path, layers_dir, now_iso8601,
+    records_path,
     strategy_dir, COMPOSITION_FILE_NAME,
     JOURNAL_FILE_NAME, LAYERS_DIR_NAME, RECORDS_FILE_NAME,
 };
