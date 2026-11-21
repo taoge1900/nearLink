@@ -266,7 +266,22 @@ impl Link {
         identity: &Identity,
         budget: Duration,
     ) -> Result<Self, LinkError> {
-        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
+        Self::connect_with_cadence(socket, peer, identity, budget, PUNCH_INTERVAL)
+    }
+
+    /// `connect` with the probe cadence supplied by the caller.
+    ///
+    /// The cadence is how often we send a probe and how long we wait for an answer, so a strategy
+    /// layer that tuned `punch_interval_ms` can only take effect through here. Kept as a separate
+    /// entry point so every existing caller keeps the built-in interval and no signature changes.
+    pub fn connect_with_cadence(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+        punch_interval: Duration,
+    ) -> Result<Self, LinkError> {
+        socket.set_read_timeout(Some(punch_interval))?;
         let session = SessionId::random();
         let deadline = Instant::now() + budget;
 
