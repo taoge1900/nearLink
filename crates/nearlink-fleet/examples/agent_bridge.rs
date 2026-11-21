@@ -51,6 +51,7 @@ fn main() {
         "send" => send(&args),
         "poll" => poll(&args),
         "log" => log(&args),
+        "watch" => watch(&args),
         other => Err(format!("unknown command {other:?}")),
     };
     if let Err(error) = result {
@@ -371,6 +372,85 @@ fn say_goodbye<D: nearlink_fleet::channel::Datagram>(channel: &Channel<D>) {
         &Request::new("chat", "bye", Value::Null),
         Duration::from_millis(500),
     );
+}
+
+
+/// Watches this side's inbox and wakes the local agent when mail arrives.
+///
+/// A bridge is a mailbox, not a pager: without this loop an arriving message sits in the file
+/// until a human gives the agent a turn, which is exactly the relaying this channel exists to
+/// remove. The loop polls the local mailbox (no network involved), runs the configured command
+/// once per new message with the text on stdin, and only then advances its cursor — a command
+/// that crashes is retried on the next poll rather than silently swallowing the message.
+fn watch(args: &[String]) -> Result<(), String> {
+    let mailbox = mailbox_path(args)?;
+    let interval: u64 = flag(args, "--interval")
+        .unwrap_or_else(|| "5".into())
+        .parse()
+        .map_err(|e| format!("bad --interval: {e}"))?;
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let program = flag(args, "--exec");
+    let mut fixed: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--arg" {
+            if let Some(value) = args.get(index + 1) {
+                fixed.push(value.clone());
+            }
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    if program.is_none() && !dry_run {
+        return Err("--exec PROGRAM or --dry-run is required".into());
+    }
+    let mut after = flag(args, "--after").unwrap_or_default();
+    eprintln!(
+        "watching {} (cursor {}, every {}s, {})",
+        mailbox.display(),
+        if after.is_empty() { "start" } else { &after },
+        interval,
+        if dry_run { "dry run".into() } else { program.clone().unwrap_or_default() }
+    );
+    loop {
+        let messages = read_mailbox(&mailbox);
+        let start = if after.is_empty() {
+            0
+        } else {
+            messages
+                .iter()
+                .position(|message| message.id == after)
+                .map(|position| position + 1)
+                .unwrap_or(0)
+        };
+        for message in &messages[start..] {
+            if dry_run {
+                eprintln!("would wake agent for {} from {}: {}", message.id, message.from, message.text);
+            } else if let Some(program) = &program {
+                let mut command = std::process::Command::new(program);
+                command
+                    .args(&fixed)
+                    .env("BRIDGE_ID", &message.id)
+                    .env("BRIDGE_FROM", &message.from)
+                    .stdin(std::process::Stdio::piped());
+                match command.spawn() {
+                    Ok(mut child) => {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(message.text.as_bytes());
+                        }
+                        match child.wait() {
+                            Ok(status) => eprintln!("agent for {} exited {status}", message.id),
+                            Err(error) => return Err(format!("waiting on the agent failed: {error}")),
+                        }
+                    }
+                    Err(error) => return Err(format!("could not start {program}: {error}")),
+                }
+            }
+            after = message.id.clone();
+        }
+        std::thread::sleep(Duration::from_secs(interval));
+    }
 }
 
 fn log(args: &[String]) -> Result<(), String> {
