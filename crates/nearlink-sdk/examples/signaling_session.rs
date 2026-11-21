@@ -146,6 +146,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // three global IPv6 addresses and lets the OS choose among them otherwise -- see
         // `ConnectOptions::local_addr`.
         local_addr: std::env::args().nth(7).and_then(|a| a.parse().ok()),
+        // No caller-pinned cadence: this example exercises the strategy layer's own resolution.
+        punch_interval_ms: None,
     };
 
     let conn = match role.as_str() {

@@ -436,6 +436,22 @@ pub(crate) fn local_strategy_params() -> nearlink_strategy::StrategyParams {
     local_strategy(&local_environment()).params
 }
 
+/// The parameters one attempt runs with: the strategy layer's resolution, with a caller-pinned
+/// punch cadence taking precedence when there is one.
+///
+/// Extracted so the precedence and the clamp are testable without a live connection. `None` is the
+/// normal path and must be indistinguishable from not having the option at all.
+fn attempt_params(
+    strategy: nearlink_strategy::StrategyParams,
+    punch_interval_ms: Option<u64>,
+) -> nearlink_strategy::StrategyParams {
+    let mut params = strategy;
+    if let Some(ms) = punch_interval_ms {
+        params.punch_interval_ms = ms.clamp(PUNCH_INTERVAL_MIN_MS, PUNCH_INTERVAL_MAX_MS);
+    }
+    params
+}
+
 /// The addresses this machine advertises, as the plugins see it.
 ///
 /// The candidate-source seam, wired: the built-in route probe contributes this machine's routable
@@ -514,6 +530,11 @@ impl fmt::Debug for Identity {
     }
 }
 
+/// The strategy layer's bounds for `punch_interval_ms` ([`StrategyParams`]'s own table). A
+/// caller override is clamped to them rather than allowed to leave the range the layer validated.
+const PUNCH_INTERVAL_MIN_MS: u64 = 20;
+const PUNCH_INTERVAL_MAX_MS: u64 = 2_000;
+
 /// How the caller wants the link established.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -536,6 +557,14 @@ pub struct ConnectOptions {
     /// peer punches a hole in a mapping that our own traffic never uses, and nothing arrives. The
     /// symptom is a punch that times out while both ends are demonstrably sending.
     pub local_addr: Option<std::net::IpAddr>,
+    /// Pin the probe cadence for this attempt, overriding what the strategy layer prescribes.
+    ///
+    /// The strategy layer stays the source of a machine's tuning; this exists for a caller that must
+    /// run one attempt at a cadence it measured itself — a probe, a test, a diagnostic. `None` is
+    /// the normal path and keeps the resolved strategy. A value outside the strategy layer's own
+    /// bounds is clamped to them rather than accepted: a 1 ms cadence is a flood, and an override
+    /// that can break a machine is not worth having.
+    pub punch_interval_ms: Option<u64>,
 }
 
 impl Default for ConnectOptions {
@@ -545,6 +574,7 @@ impl Default for ConnectOptions {
             local_port: 0,
             reconnect: ReconnectPolicy::default(),
             local_addr: None,
+            punch_interval_ms: None,
         }
     }
 }
@@ -1350,6 +1380,7 @@ impl Connection {
                             // in a substitute on the retry, which is precisely the attack the
                             // original check exists to stop.
                             Some(target.expected),
+                            options.punch_interval_ms,
                         )
                         .map_err(Error::Signaling)
                     });
@@ -1446,6 +1477,7 @@ impl Connection {
         local_addr: Option<std::net::IpAddr>,
         budget: Duration,
         expected_identity: Option<[u8; 32]>,
+        punch_interval_ms: Option<u64>,
     ) -> Result<nearlink_engine::Link, String> {
         // A pinned source address settles the family before the race, which is the point: on a host
         // with several global addresses the OS would otherwise choose, and the address it chooses is
@@ -1470,7 +1502,15 @@ impl Connection {
             if addrs.is_empty() {
                 return Err(format!("no candidate matches the pinned local address {addr}"));
             }
-            return Self::establish_on(registry, socket, &addrs, identity, budget, expected_identity);
+            return Self::establish_on(
+                registry,
+                socket,
+                &addrs,
+                identity,
+                budget,
+                expected_identity,
+                punch_interval_ms,
+            );
         }
 
         // Group by family, preserving order within each.
@@ -1506,6 +1546,7 @@ impl Connection {
                         &identity,
                         budget,
                         expected_identity,
+                        punch_interval_ms,
                     )
                 })();
                 let _ = tx.send(attempt);
@@ -1543,6 +1584,7 @@ impl Connection {
         identity: &Identity,
         budget: Duration,
         expected_identity: Option<[u8; 32]>,
+        punch_interval_ms: Option<u64>,
     ) -> Result<nearlink_engine::Link, String> {
         let env = local_environment();
 
@@ -1561,14 +1603,16 @@ impl Connection {
         // concurrently on one shared socket, and the first to open a NAT mapping wins. Which
         // punchers are active is now a question about this network as well: a technique that
         // declines the environment is not raced in it.
+        // A caller may pin this attempt's cadence; `None` keeps the strategy layer's resolved value.
+        let params = attempt_params(strategy.params, punch_interval_ms);
         // The deployment's budget is a ceiling on the caller's: a caller may always be more
         // impatient than the machine's parameters, never more patient — otherwise an adaptation
         // lowering the budget would change nothing for callers that pass their own.
-        let budget = budget.min(strategy.params.connect_budget());
+        let budget = budget.min(params.connect_budget());
         let session = nearlink_engine::SessionId::random();
         let Some(opened) = nearlink_engine::race_punchers(
             registry,
-            &strategy.params,
+            &params,
             &env,
             &socket,
             candidates,
@@ -1641,6 +1685,7 @@ impl Connection {
                 options.local_addr,
                 budget,
                 expected_identity,
+                options.punch_interval_ms,
             ) {
                 Ok(link) => {
                     if Self::claim_direct(&worker_state, &worker_observer) {
@@ -2279,6 +2324,28 @@ mod tests {
         // Metrics stay honest: nothing was measured, so nothing is reported.
         assert_eq!(conn.metrics().rtt_ms, None);
         assert_eq!(conn.metrics().sent, 0);
+    }
+
+    #[test]
+    fn a_caller_pinned_cadence_overrides_the_strategy_and_none_keeps_it() {
+        isolate_product_state();
+        let strategy = nearlink_strategy::StrategyParams::new();
+        assert_eq!(
+            attempt_params(strategy, None).punch_interval_ms,
+            strategy.punch_interval_ms,
+            "None must be indistinguishable from not having the option at all"
+        );
+        assert_eq!(attempt_params(strategy, Some(60)).punch_interval_ms, 60);
+        assert_eq!(
+            attempt_params(strategy, Some(1)).punch_interval_ms,
+            PUNCH_INTERVAL_MIN_MS,
+            "an override below the strategy layer's floor is clamped, not accepted"
+        );
+        assert_eq!(
+            attempt_params(strategy, Some(60_000)).punch_interval_ms,
+            PUNCH_INTERVAL_MAX_MS,
+            "an override above the strategy layer's ceiling is clamped, not accepted"
+        );
     }
 
     #[test]
