@@ -547,7 +547,32 @@ impl Link {
         probe_targets: &[SocketAddr],
         should_stop: &dyn Fn() -> bool,
     ) -> Result<Self, LinkError> {
-        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
+        Self::accept_with_probe_cadence(
+            socket,
+            identity,
+            budget,
+            probe_targets,
+            should_stop,
+            PUNCH_INTERVAL,
+        )
+    }
+
+    /// [`Link::accept_with_probe`] with the probe cadence supplied by the caller.
+    ///
+    /// The controlled end is half of every punch: it must *send* or its NAT mapping is never opened
+    /// and the caller's probes are dropped. So a strategy layer that tuned `punch_interval_ms` has
+    /// to reach this side as well, or the same network gets two different cadences depending on
+    /// which end dialled. Kept as a separate entry point so every existing caller keeps the
+    /// built-in interval.
+    pub fn accept_with_probe_cadence(
+        socket: UdpSocket,
+        identity: &Identity,
+        budget: Duration,
+        probe_targets: &[SocketAddr],
+        should_stop: &dyn Fn() -> bool,
+        punch_interval: Duration,
+    ) -> Result<Self, LinkError> {
+        socket.set_read_timeout(Some(punch_interval))?;
         let deadline = Instant::now() + budget;
 
         // Phase 1: wait for a probe, and answer it. Answering is what opens *our* side of the hole.
@@ -571,7 +596,8 @@ impl Link {
                 return Err(LinkError::NoPathWithinBudget);
             }
             // Sent before every read: the read blocks for the probe interval, so this is one round
-            // of probes per interval -- the same cadence the punch itself uses.
+            // of probes per interval -- the cadence the caller supplied (the strategy layer's
+            // `punch_interval_ms` in the product), or the engine default for old callers.
             for target in probe_targets {
                 let _ = socket.send_to(&Message::Punch { session: probe_session }.encode(), *target);
             }
@@ -1397,6 +1423,61 @@ mod tests {
         let accepted = accepting.join().unwrap().expect("accept must complete");
         assert_eq!(link.peer_identity(), pk_b);
         assert_eq!(accepted.peer_identity(), pk_a);
+    }
+
+    #[test]
+    fn a_caller_supplied_accept_cadence_changes_the_probe_rate() {
+        // The controlled end is half of the punch: it must send, or its NAT mapping never opens
+        // and the caller's probes are dropped. So a strategy layer that tuned `punch_interval_ms`
+        // has to reach this side too, and the observable is the rate at which a fake peer sees
+        // punches. `link_is_dead`-style timing heuristics are not involved here: this is the
+        // probe loop itself.
+        let probes_in = |punch_interval: Duration| -> usize {
+            let prober = UdpSocket::bind("127.0.0.1:0").expect("prober socket");
+            let target = UdpSocket::bind("127.0.0.1:0").expect("target socket");
+            let target_addr = target.local_addr().expect("target address");
+            target
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .expect("read timeout");
+            let identity = Identity::generate();
+            let accepting = thread::spawn(move || {
+                Link::accept_with_probe_cadence(
+                    prober,
+                    &identity,
+                    Duration::from_millis(300),
+                    &[target_addr],
+                    &|| false,
+                    punch_interval,
+                )
+            });
+            let mut buffer = [0u8; 512];
+            let mut punches = 0;
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                match target.recv_from(&mut buffer) {
+                    Ok((n, _)) if matches!(Message::decode(&buffer[..n]), Ok(Message::Punch { .. })) => {
+                        punches += 1;
+                    }
+                    Ok(_) => {}
+                    // The fake peer never answers, so the accepting end runs out its budget and
+                    // stops probing; the read timeout is how this watcher learns that.
+                    Err(_) => break,
+                }
+            }
+            let _ = accepting.join();
+            punches
+        };
+
+        let fast = probes_in(Duration::from_millis(40));
+        let slow = probes_in(Duration::from_millis(250));
+        assert!(
+            fast >= 5,
+            "a 40 ms accept cadence must probe several times in 300 ms, saw {fast}"
+        );
+        assert!(
+            slow <= 2,
+            "a 250 ms accept cadence must not probe at the fast rate, saw {slow}"
+        );
     }
 
     #[test]
