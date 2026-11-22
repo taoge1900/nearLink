@@ -1981,9 +1981,29 @@ impl Connection {
                 ) {
                     Ok(link) => {
                         let shared = Arc::new(Mutex::new(link));
-                        if Self::claim_direct(&worker_state, &worker_observer) {
-                            *worker_link.lock().unwrap() = Some(shared.clone());
+                        // Only the thread that claimed the connection's one session may install,
+                        // watch or clear the shared link slot. The other address family can complete
+                        // a handshake for the same caller while the first is already Direct -- the
+                        // caller races families and abandons the loser -- so this thread can hold a
+                        // duplicate link nobody uses. Watching that duplicate and clearing the shared
+                        // slot when it falls silent is what killed healthy sessions: with reconnect
+                        // enabled, every accepted session was torn down about one dead_after (>5s)
+                        // after the caller arrived, because the abandoned link never received a byte.
+                        // A duplicate is released and this thread re-arms instead; the claiming thread
+                        // owns teardown and re-arming for the session.
+                        if !Self::claim_direct(&worker_state, &worker_observer) {
+                            Self::listen_trace(
+                                family_round,
+                                &format!(
+                                    "another thread owns the session; releasing the duplicate {family} link"
+                                ),
+                            );
+                            if policy.attempts == 0 {
+                                return;
+                            }
+                            continue;
                         }
+                        *worker_link.lock().unwrap() = Some(shared.clone());
 
                         // Hold the link until it dies. The application reads it -- that is the
                         // documented contract, and a link nobody reads stops answering -- so this
@@ -2378,5 +2398,93 @@ mod tests {
         ] {
             assert_eq!(LinkState::from_u8(s.to_u8()), s);
         }
+    }
+
+    #[test]
+    fn a_duplicate_family_link_does_not_retire_the_installed_session() {
+        isolate_product_state();
+        // A listener that watches accepted sessions, which is the agent host's configuration
+        // (ReconnectPolicy::forever with its own intervals). quick() is the same code path with a
+        // short window, so the regression is visible within a second instead of five.
+        let options = ConnectOptions {
+            direct_timeout: Duration::from_millis(500),
+            reconnect: ReconnectPolicy::quick(),
+            ..Default::default()
+        };
+        // A concrete port: the listener has to be dialled, and a port chosen by the OS would not
+        // be knowable to the caller.
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let listener = Connection::listen("listener", port, options.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let first: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let caller = Connection::connect("first", &[first], options.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while caller.state() != LinkState::Direct {
+            assert!(Instant::now() < deadline, "the first caller never connected");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let listener_session = loop {
+            if let Ok(session) = listener.session() {
+                break session;
+            }
+            assert!(Instant::now() < deadline, "the listener never installed a session");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let caller_session = caller.session().expect("the caller has a session");
+        // Answer the listener's liveness probes. A link whose application does not read stops
+        // answering, and this test is about a session that is demonstrably healthy.
+        let reader_session = caller_session.clone();
+        let reading = Arc::new(AtomicBool::new(true));
+        let reader_flag = reading.clone();
+        let reader = std::thread::spawn(move || {
+            while reader_flag.load(Ordering::Relaxed) {
+                let _ = reader_session.recv(Duration::from_millis(20));
+            }
+        });
+
+        // The second address family the listener arms. Without it the listener can only accept one
+        // link at a time and the duplicate this test pins cannot arise.
+        let Ok(v6) = UdpSocket::bind("[::1]:0") else {
+            reading.store(false, Ordering::Relaxed);
+            let _ = reader.join();
+            caller.stop();
+            listener.stop();
+            return;
+        };
+        drop(v6);
+        let second: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+        let other = Connection::connect("second", &[second], options).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while other.state() != LinkState::Direct {
+            assert!(
+                Instant::now() < deadline,
+                "the second caller never completed a handshake"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The listener accepted a second authenticated link while its first session was installed.
+        // Nothing reads the duplicate, so it falls silent immediately; one dead_after plus two
+        // confirmations is enough for the faulty listener to retire the real session, so waiting
+        // past that window is the assertion.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            listener.is_current_session(&listener_session),
+            "a duplicate link the listener could not own retired the installed session"
+        );
+        // And the session still carries data: the assertion above is not merely about a slot.
+        caller_session
+            .send(b"still here")
+            .expect("send on the installed session");
+        let received = listener_session.recv(Duration::from_secs(2)).expect("recv");
+        assert_eq!(received.as_deref(), Some(&b"still here"[..]));
+
+        reading.store(false, Ordering::Relaxed);
+        let _ = reader.join();
+        caller.stop();
+        other.stop();
+        listener.stop();
     }
 }
