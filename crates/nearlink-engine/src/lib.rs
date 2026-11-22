@@ -67,7 +67,7 @@ pub use plugins::{
 pub use registry::{race_punchers, PluginRegistry, PluginReport};
 pub use crypto::{content_digest, CryptoError, EphemeralKey, Identity, SessionKey, SharedSecret};
 pub use link::{
-    order_candidates, Link, LinkError, LinkMetrics, LinkState, PUNCH_INTERVAL,
+    order_candidates, AcceptClaim, Link, LinkError, LinkMetrics, LinkState, PUNCH_INTERVAL,
 };
 
 /// The engine-wide default parameters, resolved against this machine's adaptation layers.

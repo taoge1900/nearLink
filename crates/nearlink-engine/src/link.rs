@@ -82,6 +82,19 @@ pub enum LinkError {
     Crypto(CryptoError),
     /// The link is not in a state where this call makes sense.
     WrongState(LinkState),
+    /// Another accepting end already owns the session this handshake belongs to.
+    ///
+    /// A listener bound to several address families receives the same caller's `Hello` on more
+    /// than one of them. Only one link can be the session; the others end without answering, so the
+    /// caller cannot complete a handshake the listener will never read (see [`AcceptClaim`]).
+    SessionClaimed,
+    /// The attempt was abandoned by its own caller.
+    ///
+    /// Distinct from [`LinkError::NoPathWithinBudget`] on purpose: nothing was learned about the
+    /// path, so reporting it as a network failure would put a false diagnosis in front of whoever
+    /// reads `last_error`. The SDK uses this when another address family won the race and the
+    /// remaining `Hello` retransmissions would otherwise keep announcing a dead attempt.
+    Cancelled,
 }
 
 impl std::fmt::Display for LinkError {
@@ -92,6 +105,8 @@ impl std::fmt::Display for LinkError {
             Self::UnacceptablePeerKey => f.write_str("peer offered an unusable public key"),
             Self::Crypto(e) => write!(f, "cryptographic failure: {e}"),
             Self::WrongState(s) => write!(f, "link is {s:?}, which does not allow that call"),
+            Self::SessionClaimed => f.write_str("another accept already owns this session"),
+            Self::Cancelled => f.write_str("the attempt was abandoned by its own caller"),
         }
     }
 }
@@ -102,6 +117,23 @@ impl From<io::Error> for LinkError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
     }
+}
+
+/// Decides which of a listener's accept threads may answer a caller.
+///
+/// A listener bound to both address families accepts on both, and one caller dials both at once.
+/// The caller keeps the first handshake it completes, so if both accept threads answer, the caller
+/// can keep a link the listener did not install as its session — both ends report `Direct` and no
+/// application byte ever arrives. The listener therefore arbitrates *before* it answers: the
+/// callback is invoked once the initiator is authenticated and immediately before `HelloAck`
+/// leaves, a thread that is not the owner returns from the accept without sending one, and its
+/// caller can never complete the handshake.
+pub struct AcceptClaim<'a> {
+    /// Claims the session. Exactly one accept wins; the first call to return `true` owns it.
+    pub claim: &'a dyn Fn() -> bool,
+    /// Undoes [`AcceptClaim::claim`] when the answer could not be sent, so a failed answer does not
+    /// leave the session claimed with no listener behind it.
+    pub release: &'a dyn Fn(),
 }
 
 /// An established link.
@@ -375,6 +407,26 @@ impl Link {
         budget: Duration,
         session: SessionId,
     ) -> Result<Self, LinkError> {
+        Self::handshake_until(socket, peer, identity, budget, session, &|| false)
+    }
+
+    /// [`Link::handshake`] that can be abandoned by its own caller.
+    ///
+    /// The SDK races one attempt per address family and keeps the first to succeed, so the others
+    /// become attempts nobody will ever use. Leaving them running is not harmless: an abandoned
+    /// attempt keeps resending its `Hello`, and a listener that has just re-armed can claim that
+    /// stale `Hello` as a session. It then installs a link whose other end has gone, and the caller
+    /// that is actually connecting is refused until the listener notices — a phantom session.
+    /// `should_stop` is checked between reads, so an abandoned attempt stops within one probe
+    /// interval and its socket is released.
+    pub fn handshake_until(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+        session: SessionId,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Self, LinkError> {
         socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
         let deadline = Instant::now() + budget;
 
@@ -397,6 +449,9 @@ impl Link {
         // arbitration below, it becomes theirs.
         let mut link_session = session;
         while Instant::now() < deadline && established.is_none() {
+            if should_stop() {
+                return Err(LinkError::Cancelled);
+            }
             // Read unfiltered on purpose. The peer's `Hello` carries *its* session, not ours, so a
             // read filtered to our session would discard exactly the packet the arbitration below
             // needs. The protection that filter provided is kept where it actually matters: the
@@ -572,6 +627,35 @@ impl Link {
         should_stop: &dyn Fn() -> bool,
         punch_interval: Duration,
     ) -> Result<Self, LinkError> {
+        let claim = || true;
+        let release = || {};
+        Self::accept_with_probe_arbitrated(
+            socket,
+            identity,
+            budget,
+            probe_targets,
+            should_stop,
+            punch_interval,
+            &AcceptClaim { claim: &claim, release: &release },
+        )
+    }
+
+    /// [`Link::accept_with_probe_cadence`] with arbitration between the listener's accept threads.
+    ///
+    /// The same accept, except that the answer to the initiator is only sent after `claim` says
+    /// this thread owns the session. A listener with one socket passes a claim that always wins
+    /// (the wrapper above does exactly that); a listener on several address families passes the
+    /// shared session state, and every thread that loses ends its accept with
+    /// [`LinkError::SessionClaimed`] instead of completing a second handshake for one caller.
+    pub fn accept_with_probe_arbitrated(
+        socket: UdpSocket,
+        identity: &Identity,
+        budget: Duration,
+        probe_targets: &[SocketAddr],
+        should_stop: &dyn Fn() -> bool,
+        punch_interval: Duration,
+        claim: &AcceptClaim<'_>,
+    ) -> Result<Self, LinkError> {
         socket.set_read_timeout(Some(punch_interval))?;
         let deadline = Instant::now() + budget;
 
@@ -659,16 +743,24 @@ impl Link {
                         &session,
                         &ephemeral.public_key(),
                     );
-                    socket.send_to(
-                        &Message::HelloAck {
-                            session,
-                            ephemeral: ephemeral.public_key(),
-                            identity: identity.public_key(),
-                            signature,
-                        }
-                        .encode(),
-                        peer,
-                    )?;
+                    // Everything fallible is done before the claim, so the claim is the commit
+                    // point: the answer is what makes the caller believe it holds this session,
+                    // and answering before the session is owned is how the caller ends up holding
+                    // a link the listener never installs.
+                    let answer = Message::HelloAck {
+                        session,
+                        ephemeral: ephemeral.public_key(),
+                        identity: identity.public_key(),
+                        signature,
+                    }
+                    .encode();
+                    if !(claim.claim)() {
+                        return Err(LinkError::SessionClaimed);
+                    }
+                    if let Err(error) = socket.send_to(&answer, peer) {
+                        (claim.release)();
+                        return Err(error.into());
+                    }
                     established = Some((shared.derive_session_key(&session), their_identity));
                     break;
                 }
@@ -1661,6 +1753,102 @@ mod tests {
         let link_r = responder.join().unwrap().expect("responder must complete");
         assert_eq!(link_i.peer_identity(), expected_r, "initiator authenticated the responder");
         assert_eq!(link_r.peer_identity(), expected_i, "responder authenticated the initiator");
+    }
+
+    #[test]
+    fn only_the_claimed_accept_reaches_the_caller() {
+        // The residual race this pins: a listener on two address families receives one caller's
+        // Hello on both, and the caller keeps the first handshake it completes. An accept that
+        // answers before it owns the session therefore lets the caller keep a link the listener
+        // never installs -- both ends report Direct and no application byte arrives. The claim has
+        // to happen before the answer, so the losing accept never completes its caller's handshake
+        // at all. One caller here dials both families, exactly as the SDK's establish() does.
+        let responders: Vec<UdpSocket> = (0..2)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let responder_addrs: Vec<SocketAddr> = responders
+            .iter()
+            .map(|socket| socket.local_addr().unwrap())
+            .collect();
+        let callers: Vec<UdpSocket> = (0..2)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let caller_addrs: Vec<SocketAddr> = callers
+            .iter()
+            .map(|socket| socket.local_addr().unwrap())
+            .collect();
+        let responder_identities: Vec<Identity> = (0..2).map(|_| Identity::generate()).collect();
+        let caller_identities: Vec<Identity> = (0..2).map(|_| Identity::generate()).collect();
+
+        let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut accepts = Vec::new();
+        for (socket, identity) in responders.into_iter().zip(responder_identities) {
+            let claimed = claimed.clone();
+            accepts.push(thread::spawn(move || {
+                let claim = || {
+                    claimed
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                };
+                let release = || {
+                    claimed.store(false, Ordering::SeqCst);
+                };
+                let claim = AcceptClaim { claim: &claim, release: &release };
+                Link::accept_with_probe_arbitrated(
+                    socket,
+                    &identity,
+                    Duration::from_secs(2),
+                    &[],
+                    &|| false,
+                    PUNCH_INTERVAL,
+                    &claim,
+                )
+            }));
+        }
+        let mut dials = Vec::new();
+        for ((socket, identity), peer) in callers
+            .into_iter()
+            .zip(caller_identities)
+            .zip(responder_addrs.iter().copied())
+        {
+            dials.push(thread::spawn(move || {
+                Link::handshake(socket, peer, &identity, Duration::from_secs(2), SessionId::random())
+            }));
+        }
+
+        let accepts: Vec<Result<Link, LinkError>> =
+            accepts.into_iter().map(|thread| thread.join().unwrap()).collect();
+        let dials: Vec<Result<Link, LinkError>> =
+            dials.into_iter().map(|thread| thread.join().unwrap()).collect();
+
+        let owner = accepts
+            .iter()
+            .position(|result| result.is_ok())
+            .expect("exactly one accept must own the session");
+        let answered = dials
+            .iter()
+            .position(|result| result.is_ok())
+            .expect("only the accepted caller can complete a handshake");
+        assert_eq!(
+            owner, answered,
+            "the caller that completed is not the one the listener claimed"
+        );
+        assert_eq!(
+            accepts[owner].as_ref().unwrap().peer_addr(),
+            caller_addrs[owner],
+            "the link must belong to the caller whose handshake completed"
+        );
+        let loser = accepts.iter().position(|result| result.is_err()).unwrap();
+        assert!(
+            matches!(&accepts[loser], Err(LinkError::SessionClaimed)),
+            "the losing accept must report the claim, got {:?}",
+            accepts[loser].as_ref().err().map(|error| error.to_string())
+        );
+        assert!(
+            matches!(&dials[loser], Err(LinkError::NoPathWithinBudget)),
+            "the unanswered caller must time out rather than complete a second handshake, got {:?}",
+            dials[loser].as_ref().err().map(|error| error.to_string())
+        );
     }
 
     #[test]

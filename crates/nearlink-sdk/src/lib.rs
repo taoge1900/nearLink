@@ -1510,6 +1510,8 @@ impl Connection {
                 budget,
                 expected_identity,
                 punch_interval_ms,
+                // One family was pinned, so there is no race to lose.
+                &|| false,
             );
         }
 
@@ -1531,14 +1533,20 @@ impl Connection {
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
+        // Set as soon as one family wins, so the others stop retransmitting their Hello. An
+        // abandoned attempt that keeps talking can be claimed as a session by a listener that has
+        // just re-armed, and the caller that is actually connecting then finds the session taken.
+        let decided = Arc::new(AtomicBool::new(false));
         for (family, addrs) in families {
             let tx = tx.clone();
             let identity = identity.clone();
             let registry = registry.clone();
+            let decided = decided.clone();
             std::thread::spawn(move || {
                 let attempt = (|| -> Result<nearlink_engine::Link, String> {
                     let socket = UdpSocket::bind(SocketAddr::new(family, local_port))
                         .map_err(|e| format!("could not bind {family}: {e}"))?;
+                    let abandoned = || decided.load(Ordering::SeqCst);
                     Self::establish_on(
                         &registry,
                         socket,
@@ -1547,6 +1555,7 @@ impl Connection {
                         budget,
                         expected_identity,
                         punch_interval_ms,
+                        &abandoned,
                     )
                 })();
                 let _ = tx.send(attempt);
@@ -1562,7 +1571,10 @@ impl Connection {
         let mut first_error: Option<String> = None;
         for attempt in rx {
             match attempt {
-                Ok(link) => return Ok(link),
+                Ok(link) => {
+                    decided.store(true, Ordering::SeqCst);
+                    return Ok(link);
+                }
                 Err(e) => {
                     if first_error.is_none() {
                         first_error = Some(e);
@@ -1577,6 +1589,11 @@ impl Connection {
     }
 
     /// One family's attempt: race the punchers on this socket, then handshake over the winner.
+    ///
+    /// `abandoned` is the caller's "another family won" signal, passed into the handshake so the
+    /// losing attempt stops announcing itself instead of running out its whole budget. The punch
+    /// phase cannot be cancelled through the plugin ABI, but it sends only probes under its own
+    /// session, never a `Hello`, so it cannot claim a session the way a stale handshake can.
     fn establish_on(
         registry: &std::sync::Arc<nearlink_engine::PluginRegistry>,
         socket: UdpSocket,
@@ -1585,6 +1602,7 @@ impl Connection {
         budget: Duration,
         expected_identity: Option<[u8; 32]>,
         punch_interval_ms: Option<u64>,
+        abandoned: &dyn Fn() -> bool,
     ) -> Result<nearlink_engine::Link, String> {
         let env = local_environment();
 
@@ -1627,8 +1645,15 @@ impl Connection {
 
         // Authenticating the peer is *not* pluggable. A plugin decides where to try; only the
         // handshake decides whether whoever answered is who they claim to be.
-        let link = nearlink_engine::Link::handshake(socket, opened, &identity.inner, budget, session)
-            .map_err(|e| format!("the path to {opened} opened but the handshake failed: {e}"))?;
+        let link = nearlink_engine::Link::handshake_until(
+            socket,
+            opened,
+            &identity.inner,
+            budget,
+            session,
+            abandoned,
+        )
+        .map_err(|e| format!("the path to {opened} opened but the handshake failed: {e}"))?;
 
         if let Some(expected) = expected_identity {
             if link.peer_identity() != expected {
@@ -1972,38 +1997,44 @@ impl Connection {
                 // interval: the same port is usually bound again immediately, by the same program
                 // restarting, and a slow release becomes "address in use".
                 let stopping = worker_stopped.clone();
-                match nearlink_engine::Link::accept_with_probe(
+                // The claim travels into the accept, not after it. The engine answers the caller
+                // only after `claim` says this thread owns the session, so the other address family
+                // cannot complete a handshake for a link the listener will never read: a caller
+                // keeps the first handshake it completes, and answering a family that does not own
+                // the session is exactly how both ends reported `Direct` with no session between
+                // them. The losing thread ends its accept with `SessionClaimed` instead.
+                let claim = || Self::claim_quiet(&worker_state);
+                // Only undone when the answer itself could not be sent. Nothing observed the
+                // `Direct` state in that window, so the reset is quiet too.
+                let release = || {
+                    worker_state.store(LinkState::Punching.to_u8(), Ordering::SeqCst);
+                };
+                let ownership = nearlink_engine::AcceptClaim { claim: &claim, release: &release };
+                match nearlink_engine::Link::accept_with_probe_arbitrated(
                     socket,
                     &identity.inner,
                     round,
                     &callers,
                     &move || stopping.load(Ordering::SeqCst),
+                    nearlink_engine::PUNCH_INTERVAL,
+                    &ownership,
                 ) {
                     Ok(link) => {
+                        if worker_stopped.load(Ordering::SeqCst) {
+                            // `stop` already cleared the slot; installing the claimed session now
+                            // would leave a live link nobody owns. Dropping it here releases the
+                            // port for the next listener.
+                            release();
+                            return;
+                        }
                         let shared = Arc::new(Mutex::new(link));
                         // Only the thread that claimed the connection's one session may install,
-                        // watch or clear the shared link slot. The other address family can complete
-                        // a handshake for the same caller while the first is already Direct -- the
-                        // caller races families and abandons the loser -- so this thread can hold a
-                        // duplicate link nobody uses. Watching that duplicate and clearing the shared
-                        // slot when it falls silent is what killed healthy sessions: with reconnect
-                        // enabled, every accepted session was torn down about one dead_after (>5s)
-                        // after the caller arrived, because the abandoned link never received a byte.
-                        // A duplicate is released and this thread re-arms instead; the claiming thread
-                        // owns teardown and re-arming for the session.
-                        if !Self::claim_direct(&worker_state, &worker_observer) {
-                            Self::listen_trace(
-                                family_round,
-                                &format!(
-                                    "another thread owns the session; releasing the duplicate {family} link"
-                                ),
-                            );
-                            if policy.attempts == 0 {
-                                return;
-                            }
-                            continue;
-                        }
+                        // watch or clear the shared link slot, and now a duplicate link cannot even
+                        // exist: the other family was refused before it was answered. Installing is
+                        // all that is left, and `Direct` is published only after the slot holds the
+                        // session, so no observer hears about a session that is not yet available.
                         *worker_link.lock().unwrap() = Some(shared.clone());
+                        Self::notify_state(&worker_observer, LinkState::Direct);
 
                         // Hold the link until it dies. The application reads it -- that is the
                         // documented contract, and a link nobody reads stops answering -- so this
@@ -2045,6 +2076,31 @@ impl Connection {
                         // peer that cannot find us is unreachable however healthy our socket is.
                         if let Some(server) = signaling {
                             let _ = Self::publish(&peer_id, server, &identity, local_port);
+                        }
+                    }
+                    Err(nearlink_engine::LinkError::SessionClaimed) => {
+                        Self::listen_trace(
+                            family_round,
+                            &format!(
+                                "another thread owns the session; the {family} accept answered nothing"
+                            ),
+                        );
+                        // This family never owned the session, so there is nothing to release and
+                        // nothing to record as a failure. It also must not re-arm immediately: the
+                        // caller keeps retrying its Hello until its own budget ends, and one round
+                        // per retry would bind, publish and probe for a session this family cannot
+                        // own. Waiting for the owning session to end is what re-arms it at the only
+                        // moment it can be useful again.
+                        if policy.attempts == 0 {
+                            return;
+                        }
+                        while worker_state.load(Ordering::SeqCst) == LinkState::Direct.to_u8()
+                            && !worker_stopped.load(Ordering::SeqCst)
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if worker_stopped.load(Ordering::SeqCst) {
+                            return;
                         }
                     }
                     Err(e) => {
@@ -2237,21 +2293,35 @@ impl Connection {
     /// got there first. Two threads race for one `Connection`, and the compare-and-swap is what
     /// makes "first one wins" true rather than likely.
     fn claim_direct(state: &Arc<AtomicU8>, observer: &StateObserver) -> bool {
-        if state
+        if !Self::claim_quiet(state) {
+            return false;
+        }
+        Self::notify_state(observer, LinkState::Direct);
+        true
+    }
+
+    /// Moves `Punching` to `Direct` without telling the observer.
+    ///
+    /// The listener claims *inside* the engine's accept, before the caller is answered, so that the
+    /// other address family cannot complete a handshake for the session this one owns. The observer
+    /// is notified only once the winning link is installed in the slot: telling it earlier would
+    /// announce a session during the window where the slot is still empty.
+    fn claim_quiet(state: &Arc<AtomicU8>) -> bool {
+        state
             .compare_exchange(
                 LinkState::Punching.to_u8(),
                 LinkState::Direct.to_u8(),
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .is_err()
-        {
-            return false;
-        }
+            .is_ok()
+    }
+
+    /// Reports a transition the caller has already applied to the state.
+    fn notify_state(observer: &StateObserver, next: LinkState) {
         if let Some(cb) = observer.lock().unwrap().as_ref() {
-            cb(LinkState::Direct);
+            cb(next);
         }
-        true
     }
 
     /// Reports a failure only if nobody has claimed the link yet.
@@ -2401,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_family_link_does_not_retire_the_installed_session() {
+    fn a_second_caller_cannot_displace_the_installed_session() {
         isolate_product_state();
         // A listener that watches accepted sessions, which is the agent host's configuration
         // (ReconnectPolicy::forever with its own intervals). quick() is the same code path with a
@@ -2446,7 +2516,7 @@ mod tests {
         });
 
         // The second address family the listener arms. Without it the listener can only accept one
-        // link at a time and the duplicate this test pins cannot arise.
+        // link at a time and the second attempt this test pins cannot arise.
         let Ok(v6) = UdpSocket::bind("[::1]:0") else {
             reading.store(false, Ordering::Relaxed);
             let _ = reader.join();
@@ -2457,22 +2527,24 @@ mod tests {
         drop(v6);
         let second: SocketAddr = format!("[::1]:{port}").parse().unwrap();
         let other = Connection::connect("second", &[second], options).unwrap();
+        // The listener is serving the first session, so this attempt must never be answered: an
+        // answer would let the second caller complete a handshake for a link the listener will
+        // never install, which is exactly the failure this arbitration exists to remove.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while other.state() != LinkState::Direct {
-            assert!(
-                Instant::now() < deadline,
-                "the second caller never completed a handshake"
-            );
+        while other.state() == LinkState::Punching && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // The listener accepted a second authenticated link while its first session was installed.
-        // Nothing reads the duplicate, so it falls silent immediately; one dead_after plus two
-        // confirmations is enough for the faulty listener to retire the real session, so waiting
-        // past that window is the assertion.
+        assert_ne!(
+            other.state(),
+            LinkState::Direct,
+            "the listener answered a second caller while its own session was installed"
+        );
+        // Past the window in which the refused duplicate used to be watched and cleared: the
+        // installed session must still be the listener's current one, and not merely present.
         std::thread::sleep(Duration::from_secs(2));
         assert!(
             listener.is_current_session(&listener_session),
-            "a duplicate link the listener could not own retired the installed session"
+            "a refused second link displaced the installed session"
         );
         // And the session still carries data: the assertion above is not merely about a slot.
         caller_session
