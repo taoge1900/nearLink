@@ -114,6 +114,8 @@
     },
     "/api/v1/strategy": {
       "post": {
+        "security": [{"localBearer": []}],
+        "x-required-scope": "write_strategy",
         "tags": [
           "write"
         ],
@@ -200,6 +202,8 @@
     },
     "/api/v1/strategy/rollback": {
       "post": {
+        "security": [{"localBearer": []}],
+        "x-required-scope": "write_strategy",
         "tags": [
           "write"
         ],
@@ -238,6 +242,9 @@
     }
   },
   "components": {
+    "securitySchemes": {
+      "localBearer": {"type": "http", "scheme": "bearer", "description": "Token issued by the local user's nearlink-mcp authorize command."}
+    },
     "schemas": {
       "Diagnosis": {
         "type": "object",

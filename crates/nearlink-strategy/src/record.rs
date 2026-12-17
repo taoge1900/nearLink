@@ -204,6 +204,14 @@ impl RecordStore {
         elapsed: Option<Duration>,
         now: &str,
     ) -> TechniqueRecord {
+        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let Ok(_lock) = crate::privacy::lock_strategy(directory) else {
+            return TechniqueRecord::default();
+        };
+        if directory.parent().is_some_and(crate::privacy::private_at) {
+            return TechniqueRecord::default();
+        }
+        *self = Self::load(self.path.clone());
         let bucket = self.buckets.entry(environment_key(env)).or_default();
         let record = bucket.entry(plugin.to_string()).or_default();
         record.record(outcome == Outcome::Success, elapsed, now);

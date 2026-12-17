@@ -28,7 +28,8 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+mod migration;
 use std::time::{Duration, Instant};
 
 /// How often the initiator repeats a punch probe.
@@ -136,12 +137,34 @@ pub struct AcceptClaim<'a> {
     pub release: &'a dyn Fn(),
 }
 
+/// A previously verified Hello and the signed answer we already sent for it.
+struct HandshakeReply {
+    hello: Vec<u8>,
+    ack: Vec<u8>,
+    expires: Instant,
+    next_reply: Mutex<Instant>,
+}
+
+impl HandshakeReply {
+    fn new(hello: Message, ack: Vec<u8>) -> Self {
+        let now = Instant::now();
+        Self {
+            hello: hello.encode(),
+            ack,
+            expires: now + Duration::from_secs(5),
+            next_reply: Mutex::new(now),
+        }
+    }
+}
+
 /// An established link.
 pub struct Link {
     socket: UdpSocket,
-    peer: SocketAddr,
+    peer: RwLock<SocketAddr>,
+    migration: migration::Migration,
     session: SessionId,
     key: SessionKey,
+    handshake_reply: Option<HandshakeReply>,
     /// The peer's long-term identity key, as verified during the handshake.
     ///
     /// Exposed because it is the trust anchor the caller needs: "first connection establishes
@@ -220,6 +243,14 @@ struct RecvWindow {
 }
 
 impl RecvWindow {
+    fn loss_percent(&self) -> Option<f64> {
+        // Exclude the newest 64 counters so ordinary datagram reordering can settle.
+        let span = self.highest?.saturating_add(1).min(RECV_WINDOW);
+        let measured = span.checked_sub(64).filter(|n| *n >= 64)?;
+        let seen: u32 = self.seen[1..].iter().map(|word| word.count_ones()).sum();
+        Some(100.0 * measured.saturating_sub(seen) as f64 / f64::from(measured))
+    }
+
     fn new() -> Self {
         Self { highest: None, seen: [0; (RECV_WINDOW / 64) as usize] }
     }
@@ -313,80 +344,44 @@ impl Link {
         budget: Duration,
         punch_interval: Duration,
     ) -> Result<Self, LinkError> {
-        socket.set_read_timeout(Some(punch_interval))?;
+        Self::connect_with_cadence_until(socket, peer, identity, budget, punch_interval, &|| false)
+    }
+
+    /// Dials a candidate until the shared budget expires or the caller abandons it.
+    pub fn connect_with_cadence_until(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+        punch_interval: Duration,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Self, LinkError> {
+        if punch_interval.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "probe interval is zero").into());
+        }
         let session = SessionId::random();
-        let deadline = Instant::now() + budget;
-
-        // Phase 1: open the path. Probes go out on a cadence and *any* inbound packet carrying our
-        // session id counts as an opening — we do not require it to be an ack, because a peer whose
-        // own probe reached us before our ack did is already proof enough.
-        let mut peer_seen = false;
-        while Instant::now() < deadline && !peer_seen {
-            socket.send_to(&Message::Punch { session }.encode(), peer)?;
-            peer_seen = Self::drain_for_session(&socket, &session, None)?;
-        }
-        if !peer_seen {
-            return Err(LinkError::NoPathWithinBudget);
-        }
-
-        // Phase 2: handshake.
-        //
-        // The initiator offers an *ephemeral* key (thrown away with the session — this is what
-        // makes the session unreadable even if the identity key is stolen later) signed by its
-        // *long-term* identity (which is what proves it is the device the user expects, and closes
-        // the man-in-the-middle that an unsigned exchange would leave open).
-        let ephemeral = EphemeralKey::generate();
-        let signature =
-            identity.sign_handshake(HandshakeRole::Initiator, &session, &ephemeral.public_key());
-        socket.send_to(
-            &Message::Hello {
-                session,
-                ephemeral: ephemeral.public_key(),
-                identity: identity.public_key(),
-                signature,
+        let punch = Message::Punch { session }.encode();
+        let mut next_probe = Instant::now();
+        let deadline = next_probe + budget;
+        loop {
+            if should_stop() {
+                return Err(LinkError::Cancelled);
             }
-            .encode(),
-            peer,
-        )?;
-
-        let mut established = None;
-        while Instant::now() < deadline && established.is_none() {
-            match Self::recv_message(&socket, Some(session)) {
-                Ok(Some(Message::HelloAck {
-                    ephemeral: their_ephemeral,
-                    identity: their_identity,
-                    signature: their_signature,
-                    ..
-                })) => {
-                    if !Identity::verify_handshake(
-                        &their_identity,
-                        HandshakeRole::Responder,
-                        &session,
-                        &their_ephemeral,
-                        &their_signature,
-                    ) {
-                        // Refuse rather than continue unauthenticated. A handshake that silently
-                        // drops its authentication is worse than one that fails: the caller would
-                        // believe it holds a link to the peer it asked for.
-                        return Err(LinkError::Crypto(CryptoError::BadSignature));
-                    }
-                    let shared = ephemeral
-                        .diffie_hellman(&their_ephemeral)
-                        .ok_or(LinkError::UnacceptablePeerKey)?;
-                    established = Some((shared.derive_session_key(&session), their_identity));
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LinkError::NoPathWithinBudget);
+            }
+            if now >= next_probe {
+                socket.send_to(&punch, peer)?;
+                next_probe = (now + punch_interval).min(deadline);
+            }
+            if let Some(msg) = Self::recv_from_peer_before(&socket, peer, next_probe)? {
+                if msg.session() == session {
+                    break;
                 }
-                Ok(Some(Message::PunchAck { .. })) | Ok(None) => {
-                    // Keep the mapping alive while waiting: a NAT that has not yet seen return
-                    // traffic is within its rights to drop the mapping.
-                    socket.send_to(&Message::Punch { session }.encode(), peer)?;
-                }
-                Ok(Some(_)) => {}
-                Err(e) => return Err(e.into()),
             }
         }
-        let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
-
-        Ok(Self::new(socket, peer, session, key, peer_identity))
+        Self::handshake_on_path(socket, peer, identity, deadline, session, punch_interval, should_stop)
     }
 
     /// Completes a handshake on a path that is **already open**.
@@ -427,8 +422,20 @@ impl Link {
         session: SessionId,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<Self, LinkError> {
-        socket.set_read_timeout(Some(PUNCH_INTERVAL))?;
-        let deadline = Instant::now() + budget;
+        Self::handshake_on_path(
+            socket, peer, identity, Instant::now() + budget, session, PUNCH_INTERVAL, should_stop,
+        )
+    }
+
+    fn handshake_on_path(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        deadline: Instant,
+        session: SessionId,
+        cadence: Duration,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<Self, LinkError> {
 
         let ephemeral = EphemeralKey::generate();
         let signature =
@@ -442,8 +449,8 @@ impl Link {
             signature,
         }
         .encode();
-        socket.send_to(&hello, peer)?;
-
+        let mut next_hello = Instant::now();
+        let mut reply = None;
         let mut established = None;
         // Which session the link ends up using. Normally our own; if the peer's attempt wins the
         // arbitration below, it becomes theirs.
@@ -452,12 +459,17 @@ impl Link {
             if should_stop() {
                 return Err(LinkError::Cancelled);
             }
-            // Read unfiltered on purpose. The peer's `Hello` carries *its* session, not ours, so a
+            let now = Instant::now();
+            if now >= next_hello {
+                socket.send_to(&hello, peer)?;
+                next_hello = (now + cadence).min(deadline);
+            }
+            // Read all sessions from this peer on purpose. The peer's `Hello` carries *its* session, not ours, so a
             // read filtered to our session would discard exactly the packet the arbitration below
             // needs. The protection that filter provided is kept where it actually matters: the
             // `HelloAck` arm requires the ack to name our session, and the signature is bound to
             // that session, so a stale ack from an earlier attempt cannot pass either check.
-            match Self::recv_message(&socket, None) {
+            match Self::recv_from_peer_before(&socket, peer, next_hello) {
                 Ok(Some(Message::HelloAck {
                     session: their_session,
                     ephemeral: their_ephemeral,
@@ -483,7 +495,7 @@ impl Link {
                         .ok_or(LinkError::UnacceptablePeerKey)?;
                     established = Some((shared.derive_session_key(&session), their_identity));
                 }
-                Ok(Some(Message::Hello {
+                Ok(Some(request @ Message::Hello {
                     session: their_session,
                     ephemeral: their_ephemeral,
                     identity: their_identity,
@@ -524,16 +536,14 @@ impl Link {
                             &their_session,
                             &answering.public_key(),
                         );
-                        socket.send_to(
-                            &Message::HelloAck {
-                                session: their_session,
-                                ephemeral: answering.public_key(),
-                                identity: identity.public_key(),
-                                signature,
-                            }
-                            .encode(),
-                            peer,
-                        )?;
+                        let answer = Message::HelloAck {
+                            session: their_session,
+                            ephemeral: answering.public_key(),
+                            identity: identity.public_key(),
+                            signature,
+                        }.encode();
+                        socket.send_to(&answer, peer)?;
+                        reply = Some(HandshakeReply::new(request, answer));
                         link_session = their_session;
                         established =
                             Some((shared.derive_session_key(&their_session), their_identity));
@@ -542,32 +552,12 @@ impl Link {
                     // it will answer our Hello, so keep waiting for that HelloAck rather than
                     // acting on this one.
                 }
-                Ok(Some(Message::Punch { .. })) => {
-                    // Keep the mapping alive: a NAT that has not yet seen return traffic is within
-                    // its rights to drop the mapping, and the punch that opened it has stopped.
-                    socket.send_to(&Message::Punch { session }.encode(), peer)?;
-                }
-                Ok(None) => {
-                    // The read timed out, so resend the Hello.
-                    //
-                    // This is not belt-and-braces, and the cost of leaving it out was measured on a
-                    // real path: the responder side finishes its punch *after* this side has sent
-                    // its first Hello, so a single Hello is very often sent into a socket that is
-                    // not yet accepting. The peer then spends its whole 120 s budget waiting for a
-                    // message that will never be sent again, flips to initiator, and the two ends
-                    // deadlock as two initiators. Observed: the initiator sent for 300 s and got no
-                    // ack while the responder reported "accept did not complete".
-                    //
-                    // A handshake that opens with a single unretried datagram is not a handshake;
-                    // the punch resends its probes for exactly the same reason.
-                    socket.send_to(&hello, peer)?;
-                }
-                Ok(Some(_)) => {}
+                Ok(_) => {}
                 Err(e) => return Err(e.into()),
             }
         }
         let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
-        Ok(Self::new(socket, peer, link_session, key, peer_identity))
+        Ok(Self::new(socket, peer, link_session, key, peer_identity, reply))
     }
 
     /// Accepts a link from whoever reaches this socket first.
@@ -656,6 +646,33 @@ impl Link {
         punch_interval: Duration,
         claim: &AcceptClaim<'_>,
     ) -> Result<Self, LinkError> {
+        Self::accept_handshake(socket, identity, budget, probe_targets, should_stop, punch_interval, claim, None)
+    }
+
+    /// Accept the handshake only from the exact endpoint confirmed by rendezvous.
+    /// Leave the socket unconnected so that the established link can validate a rebinding.
+    pub fn accept_from(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        identity: &Identity,
+        budget: Duration,
+        should_stop: &dyn Fn() -> bool,
+        punch_interval: Duration,
+    ) -> Result<Self, LinkError> {
+        Self::accept_handshake(socket, identity, budget, &[], should_stop, punch_interval,
+            &AcceptClaim { claim: &|| true, release: &|| {} }, Some(peer))
+    }
+
+    fn accept_handshake(
+        socket: UdpSocket,
+        identity: &Identity,
+        budget: Duration,
+        probe_targets: &[SocketAddr],
+        should_stop: &dyn Fn() -> bool,
+        punch_interval: Duration,
+        claim: &AcceptClaim<'_>,
+        confirmed_peer: Option<SocketAddr>,
+    ) -> Result<Self, LinkError> {
         socket.set_read_timeout(Some(punch_interval))?;
         let deadline = Instant::now() + budget;
 
@@ -685,14 +702,16 @@ impl Link {
             for target in probe_targets {
                 let _ = socket.send_to(&Message::Punch { session: probe_session }.encode(), *target);
             }
-            match Self::recv_message(&socket, None)? {
-                Some(Message::Punch { session }) => {
-                    let from = Self::last_sender().ok_or(LinkError::NoPathWithinBudget)?;
+            let Some((buf, from)) = Self::recv_message_raw(&socket)? else { continue };
+            if confirmed_peer.is_some_and(|peer| peer != from) {
+                continue;
+            }
+            match Message::decode(&buf) {
+                Ok(Message::Punch { session }) => {
                     socket.send_to(&Message::PunchAck { session }.encode(), from)?;
                     break (from, session);
                 }
-                Some(Message::Hello { session, ephemeral, identity, signature }) => {
-                    let from = Self::last_sender().ok_or(LinkError::NoPathWithinBudget)?;
+                Ok(Message::Hello { session, ephemeral, identity, signature }) => {
                     socket.send_to(&Message::PunchAck { session }.encode(), from)?;
                     arrived_hello = Some((ephemeral, identity, signature));
                     break (from, session);
@@ -707,16 +726,21 @@ impl Link {
         let mut established = None;
         let mut pending = arrived_hello;
         while Instant::now() < deadline {
+            if should_stop() {
+                return Err(LinkError::Cancelled);
+            }
             let ready = match pending.take() {
                 Some((e, i, sig)) => Some((e, i, sig)),
-                None => match Self::recv_message(&socket, Some(session)) {
+                None => match Self::recv_from_peer_before(
+                    &socket, peer, deadline.min(Instant::now() + punch_interval),
+                ) {
                     Ok(Some(Message::Hello {
                         ephemeral: their_ephemeral,
                         identity: their_identity,
                         signature: their_signature,
-                        ..
-                    })) => Some((their_ephemeral, their_identity, their_signature)),
-                    Ok(Some(Message::Punch { .. })) => {
+                        session: id,
+                    })) if id == session => Some((their_ephemeral, their_identity, their_signature)),
+                    Ok(Some(Message::Punch { session: id })) if id == session => {
                         socket.send_to(&Message::PunchAck { session }.encode(), peer)?;
                         None
                     }
@@ -761,14 +785,22 @@ impl Link {
                         (claim.release)();
                         return Err(error.into());
                     }
-                    established = Some((shared.derive_session_key(&session), their_identity));
+                    let request = Message::Hello {
+                        session,
+                        ephemeral: their_ephemeral,
+                        identity: their_identity,
+                        signature: their_signature,
+                    };
+                    established = Some((
+                        shared.derive_session_key(&session), their_identity,
+                        HandshakeReply::new(request, answer),
+                    ));
                     break;
                 }
             }
         }
-        let (key, peer_identity) = established.ok_or(LinkError::NoPathWithinBudget)?;
-
-        Ok(Self::new(socket, peer, session, key, peer_identity))
+        let (key, peer_identity, reply) = established.ok_or(LinkError::NoPathWithinBudget)?;
+        Ok(Self::new(socket, peer, session, key, peer_identity, Some(reply)))
     }
 
     fn new(
@@ -777,6 +809,7 @@ impl Link {
         session: SessionId,
         key: SessionKey,
         peer_identity: [u8; IDENTITY_KEY_LEN],
+        handshake_reply: Option<HandshakeReply>,
     ) -> Self {
         // Enlarge the kernel buffers before anything flows. Bulk traffic above this engine runs a
         // reliability layer that retransmits what is lost, and with the OS defaults (64 KiB on
@@ -787,9 +820,11 @@ impl Link {
         let _ = socket2::SockRef::from(&socket).set_send_buffer_size(4 * 1024 * 1024);
         Self {
             socket,
-            peer,
+            peer: RwLock::new(peer),
+            migration: Default::default(),
             session,
             key,
+            handshake_reply,
             peer_identity,
             state: LinkState::Direct,
             send_counter: AtomicU64::new(0),
@@ -804,6 +839,22 @@ impl Link {
             // connection would then never be noticed at all.
             last_rx_us: AtomicU64::new(now_us()),
             inbox: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// An exact repeat from the selected peer can mean the original HelloAck was lost.
+    fn answer_repeated_hello(&self, bytes: &[u8], from: SocketAddr) {
+        let Some(reply) = &self.handshake_reply else { return };
+        let now = Instant::now();
+        if from != self.peer_addr() || now >= reply.expires || bytes != reply.hello
+            || self.received.load(Ordering::Relaxed) != 0
+        {
+            return;
+        }
+        let mut next = reply.next_reply.lock().unwrap();
+        if now >= *next {
+            *next = now + PUNCH_INTERVAL;
+            let _ = self.socket.send_to(&reply.ack, from);
         }
     }
 
@@ -828,7 +879,7 @@ impl Link {
             nonce,
             ciphertext,
         };
-        self.socket.send_to(&msg.encode(), self.peer)?;
+        self.socket.send_to(&msg.encode(), self.peer_addr())?;
         self.sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -877,19 +928,21 @@ impl Link {
                     self.rejected.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 };
+                if self.receive_path(&msg, from) { return Ok(()); }
                 match msg {
                     data @ Message::Data { .. } => {
-                        if let Some(plain) = self.accept_data(data) {
+                        if let Some(plain) = self.accept_data(data, from) {
                             self.inbox.lock().unwrap().push_back(plain);
                         }
                     }
-                    Message::Ping { session, token } if session == self.session => {
+                    Message::Hello { .. } => self.answer_repeated_hello(&buf, from),
+                    Message::Ping { session, token } if session == self.session && from == self.peer_addr() => {
                         self.note_rx();
                         let _ = self
                             .socket
-                            .send_to(&Message::Pong { session, token }.encode(), self.peer);
+                            .send_to(&Message::Pong { session, token }.encode(), from);
                     }
-                    Message::Pong { .. } => self.note_rx(),
+                    Message::Pong { session, .. } if session == self.session && from == self.peer_addr() => self.note_rx(),
                     // Deliberately *not* counted as arrival, and this is not a detail. A punch probe
                     // belongs to no established session -- it is what a peer sends when it is trying to
                     // build one, possibly across a different session id, possibly from a peer whose
@@ -917,7 +970,7 @@ impl Link {
     /// Shared by `recv` and by the liveness probe so that neither can skip the replay check or
     /// miscount what it dropped. Returns `None` for anything that is not authenticated application
     /// data belonging to this session, having already counted the reason.
-    fn accept_data(&self, msg: Message) -> Option<Vec<u8>> {
+    fn accept_data(&self, msg: Message, from: SocketAddr) -> Option<Vec<u8>> {
         let Message::Data { session, seq, nonce, ciphertext } = msg else {
             return None;
         };
@@ -925,7 +978,7 @@ impl Link {
             return None;
         }
         let counter = seq as u64;
-        match self.key.open(counter, &nonce, &ciphertext) {
+        match self.key.open_from_peer(counter, &nonce, &ciphertext) {
             Ok(plain) => {
                 let accepted = self.recv_window.lock().unwrap().accept(seq);
                 if !accepted {
@@ -937,6 +990,7 @@ impl Link {
                 }
                 self.received.fetch_add(1, Ordering::Relaxed);
                 self.note_rx();
+                self.check_path(from);
                 Some(plain)
             }
             Err(_) => {
@@ -973,7 +1027,7 @@ impl Link {
                 .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
             match Self::recv_message_raw(&self.socket)? {
                 None => return Ok(None),
-                Some((buf, _from)) => {
+                Some((buf, from)) => {
                     // A data message that does not authenticate is counted and dropped, not
                     // fatal: it may be a stale datagram from a previous session at the same port,
                     // which is expected, not an attack. Dropping the whole link on one bad packet
@@ -982,24 +1036,26 @@ impl Link {
                         self.rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    if self.receive_path(&msg, from) { continue; }
                     match msg {
                         // Moved rather than cloned into the shared validator: the message is not
                         // Clone, and making it Clone to satisfy one call site would be paying for
                         // the whole enum.
                         data @ Message::Data { .. } => {
-                            if let Some(plain) = self.accept_data(data) {
+                            if let Some(plain) = self.accept_data(data, from) {
                                 return Ok(Some(plain));
                             }
                             continue;
                         }
-                        Message::Ping { session, token } if session == self.session => {
+                        Message::Hello { .. } => self.answer_repeated_hello(&buf, from),
+                        Message::Ping { session, token } if session == self.session && from == self.peer_addr() => {
                             self.note_rx();
                             let _ = self.socket.send_to(
                                 &Message::Pong { session, token }.encode(),
-                                self.peer,
+                                from,
                             );
                         }
-                        Message::Pong { .. } => {
+                        Message::Pong { session, .. } if session == self.session && from == self.peer_addr() => {
                             self.note_rx();
                         }
                         _ => {
@@ -1021,7 +1077,7 @@ impl Link {
         let start = Instant::now();
         self.socket.send_to(
             &Message::Ping { session: self.session, token }.encode(),
-            self.peer,
+            self.peer_addr(),
         )?;
         // Same overall deadline as `recv`, and for the same reason: a stream of datagrams that are
         // not the reply we want must not extend this call past the timeout its caller was promised.
@@ -1033,28 +1089,30 @@ impl Link {
             self.socket
                 .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
             match Self::recv_message_raw(&self.socket) {
-                Ok(Some((buf, _))) => {
+                Ok(Some((buf, from))) => {
                     match Message::decode(&buf) {
-                        Ok(Message::Pong { token: t, .. }) if t == token => {
+                        Ok(ref msg) if self.receive_path(msg, from) => (),
+                        Ok(Message::Pong { session, token: t }) if t == token && session == self.session && from == self.peer_addr() => {
                             let rtt = start.elapsed();
                             self.rtt_us.store(rtt.as_micros() as u64, Ordering::Relaxed);
                             return Ok(rtt);
                         }
+                        Ok(Message::Hello { .. }) => self.answer_repeated_hello(&buf, from),
                         // Answer the peer's ping even though we are mid-measurement ourselves.
                         //
                         // Without this, two peers that measure at the same moment starve each
                         // other: each is waiting for a pong while holding back the other's. It is
                         // a deadlock that only appears when both sides happen to be measuring,
                         // which is exactly what two ends of a link do after connecting.
-                        Ok(Message::Ping { session, token }) if session == self.session => {
+                        Ok(Message::Ping { session, token }) if session == self.session && from == self.peer_addr() => {
                             let _ = self
                                 .socket
-                                .send_to(&Message::Pong { session, token }.encode(), self.peer);
+                                .send_to(&Message::Pong { session, token }.encode(), from);
                         }
                         // Application data that arrived while we waited: keep it for the next
                         // `recv` rather than dropping it. See the `inbox` field.
                         Ok(msg) => {
-                            if let Some(plain) = self.accept_data(msg) {
+                            if let Some(plain) = self.accept_data(msg, from) {
                                 self.inbox.lock().unwrap().push_back(plain);
                             }
                         }
@@ -1096,7 +1154,7 @@ impl Link {
 
     /// The peer's address, as observed on the wire.
     pub fn peer_addr(&self) -> SocketAddr {
-        self.peer
+        *self.peer.read().unwrap()
     }
 
     /// Live measurements.
@@ -1106,11 +1164,16 @@ impl Link {
             // `Some(0)` is meaningful and distinct from `None`: it says the path was measured and
             // the round trip is under a millisecond.
             rtt_ms: if us == RTT_UNMEASURED { None } else { Some((us / 1000) as u32) },
-            is_ipv6: self.peer.is_ipv6(),
+            is_ipv6: self.peer_addr().is_ipv6(),
             sent: self.sent.load(Ordering::Relaxed),
             received: self.received.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
         }
+    }
+
+    /// Missing authenticated sequence numbers in the settled part of the receive window.
+    pub fn receive_loss_percent(&self) -> Option<f64> {
+        self.recv_window.lock().unwrap().loss_percent()
     }
 
     /// Marks the link closed.
@@ -1119,31 +1182,6 @@ impl Link {
     }
 
     // --- internals -------------------------------------------------------
-
-    /// Sender of the most recent datagram, used by `accept` to learn the peer address.
-    ///
-    /// A thread-local rather than a return value because `recv_message` is also used on paths that
-    /// discard the sender; threading it through every signature would add noise for one caller.
-    fn last_sender() -> Option<SocketAddr> {
-        LAST_SENDER.with(|c| c.get())
-    }
-
-    fn recv_message(
-        socket: &UdpSocket,
-        only_session: Option<SessionId>,
-    ) -> Result<Option<Message>, io::Error> {
-        match Self::recv_message_raw(socket)? {
-            None => Ok(None),
-            Some((buf, from)) => {
-                LAST_SENDER.with(|c| c.set(Some(from)));
-                let msg = Message::decode(&buf).ok();
-                Ok(match (msg, only_session) {
-                    (Some(m), Some(s)) if m.session() != s => None,
-                    (m, _) => m,
-                })
-            }
-        }
-    }
 
     /// Reads one datagram, or `None` on timeout.
     ///
@@ -1172,26 +1210,22 @@ impl Link {
         }
     }
 
-    /// Consumes datagrams until one matches `session`, or the read times out.
-    fn drain_for_session(
+    /// Reads at most one datagram from the chosen peer within the current retry interval.
+    fn recv_from_peer_before(
         socket: &UdpSocket,
-        session: &SessionId,
-        _ignored: Option<()>,
-    ) -> Result<bool, io::Error> {
-        while let Some((buf, _from)) = Self::recv_message_raw(socket)? {
-            if let Ok(msg) = Message::decode(&buf) {
-                if msg.session() == *session {
-                    return Ok(true);
-                }
-            }
+        peer: SocketAddr,
+        until: Instant,
+    ) -> io::Result<Option<Message>> {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
         }
-        Ok(false)
+        socket.set_read_timeout(Some(remaining))?;
+        match Self::recv_message_raw(socket)? {
+            Some((buf, from)) if from == peer => Ok(Message::decode(&buf).ok()),
+            _ => Ok(None),
+        }
     }
-}
-
-thread_local! {
-    /// Peer address of the most recent inbound datagram. See `Link::last_sender`.
-    static LAST_SENDER: std::cell::Cell<Option<SocketAddr>> = const { std::cell::Cell::new(None) };
 }
 
 /// Orders candidates for racing.
@@ -1219,6 +1253,19 @@ mod tests {
         let a = UdpSocket::bind("127.0.0.1:0").unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").unwrap();
         (a, b)
+    }
+
+    #[test]
+    fn recv_window_loss_counts_only_settled_unique_datagrams() {
+        let mut w = RecvWindow::new();
+        assert!(w.loss_percent().is_none());
+        for seq in 0..128 {
+            if seq != 2 && seq != 126 { assert!(w.accept(seq)); }
+        }
+        assert_eq!(w.loss_percent(), Some(100.0 / 64.0));
+        assert!(w.accept(2));
+        assert!(!w.accept(2));
+        assert_eq!(w.loss_percent(), Some(0.0));
     }
 
     #[test]
@@ -1283,6 +1330,25 @@ mod tests {
         assert!(!w.accept(edge));
     }
 
+
+    #[test]
+    fn peer_port_migration_waits_for_authenticated_round_trip() {
+        let (a, b) = loopback_pair();
+        let old_b = b.local_addr().unwrap();
+        let accept = thread::spawn(move || Link::accept(b, &Identity::generate(), Duration::from_secs(3)).unwrap());
+        let a = Link::connect(a, old_b, &Identity::generate(), Duration::from_secs(3)).unwrap();
+        let mut b = accept.join().unwrap();
+        b.socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let new_b = b.local_addr();
+        b.send(b"rebound").unwrap();
+        assert_eq!(a.recv(Duration::from_secs(1)).unwrap().unwrap(), b"rebound");
+        assert_eq!(a.peer_addr(), old_b);
+        b.pump(Duration::from_millis(100)).unwrap();
+        a.pump(Duration::from_millis(100)).unwrap();
+        assert_eq!(a.peer_addr(), new_b);
+        a.send(b"new path").unwrap();
+        assert_eq!(b.recv(Duration::from_secs(1)).unwrap().unwrap(), b"new path");
+    }
 
     #[test]
     fn two_peers_punch_through_and_exchange_encrypted_data() {

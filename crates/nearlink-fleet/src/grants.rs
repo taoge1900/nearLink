@@ -102,6 +102,13 @@ pub struct TermConfig {
     /// Ceiling on captured stdout/stderr per stream (bytes kept; the rest is drained and
     /// discarded so the child cannot block on a full pipe).
     pub max_output_bytes: usize,
+    /// How many `term.submit` jobs this host keeps at once. Finished jobs are evicted
+    /// oldest-first; when every slot is running, a new submit is refused rather than queued.
+    pub max_jobs: usize,
+    /// Runtime a job gets when the request does not carry `timeout_ms`.
+    pub default_job_timeout_ms: u64,
+    /// Hard ceiling on a submitted job's runtime.
+    pub max_job_runtime_ms: u64,
 }
 
 impl Default for TermConfig {
@@ -111,6 +118,9 @@ impl Default for TermConfig {
             cwd_roots: Vec::new(),
             default_timeout_ms: 30_000,
             max_output_bytes: 64 * 1024,
+            max_jobs: 16,
+            default_job_timeout_ms: 10 * 60 * 1000,
+            max_job_runtime_ms: 60 * 60 * 1000,
         }
     }
 }

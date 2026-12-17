@@ -52,6 +52,8 @@ pub mod code {
     pub const TIMEOUT: &str = "timeout";
     /// The result would exceed [`super::MAX_RESPONSE_BYTES`].
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+    /// A bounded host resource is full (for example, every job slot is running).
+    pub const RESOURCE_EXHAUSTED: &str = "resource_exhausted";
     /// The host hit an internal inconsistency. Not an agent-recoverable condition.
     pub const INTERNAL: &str = "internal";
 }

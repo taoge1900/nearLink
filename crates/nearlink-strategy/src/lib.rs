@@ -61,6 +61,7 @@ pub mod params;
 pub mod record;
 pub mod write;
 pub mod paths;
+pub mod privacy;
 
 pub use adapt::{
     load_layers, load_strategy, resolve, verdict, AdaptationLayer, AdaptationRule, AppliedRule,

@@ -56,6 +56,31 @@ struct FileArgs {
     timeout_ms: u64,
 }
 
+/// One job on one peer. The fleet tools are batch-shaped; a job is not.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobArgs {
+    peer: String,
+    id: String,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    cursor: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+/// The peer itself is the target.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerArgs {
+    peer: String,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+}
+
 fn default_timeout() -> u64 {
     30_000
 }
@@ -186,6 +211,83 @@ impl Agent {
                 false,
             ));
         }
+        if name == "fleet_exec_async" {
+            let args: Execute = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            targets(&args.peers, args.timeout_ms)?;
+            if args.program.is_empty() {
+                return Err("program must not be empty".into());
+            }
+            let request = Request::new(
+                "term",
+                "submit",
+                json!({
+                    "program": args.program, "args": args.args, "cwd": args.cwd, "timeout_ms": args.timeout_ms,
+                }),
+            );
+            // The body answers as soon as the job starts; the runtime lives in the request body.
+            let report = self
+                .hub
+                .fan_out(&args.peers, &request, Duration::from_secs(60));
+            let mut value = report.to_json();
+            value["operation"] = json!({"domain": "term", "op": "submit"});
+            value["completion_note"] = json!("A submitted job is not a completed command. Follow each job id with fleet_job_status and fleet_job_read (cursor-based); a transport timeout here does not prove the job did not start.");
+            let failed = report.outcomes.iter().any(|row| !row.is_ok());
+            return Ok(tool_result(value, failed));
+        }
+        if matches!(
+            name,
+            "fleet_job_status" | "fleet_job_read" | "fleet_job_cancel"
+        ) {
+            let args: JobArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            if args.peer.is_empty() || args.id.is_empty() {
+                return Err("peer and id must not be empty".into());
+            }
+            let timeout = targets(&[args.peer.clone()], args.timeout_ms)?;
+            let (op, payload) = match name {
+                "fleet_job_status" => ("job_status", json!({"id": args.id})),
+                "fleet_job_cancel" => ("job_cancel", json!({"id": args.id})),
+                _ => {
+                    let stream = args.stream.as_deref().unwrap_or("stdout");
+                    if !matches!(stream, "stdout" | "stderr") {
+                        return Err("stream must be \"stdout\" or \"stderr\"".into());
+                    }
+                    let max_bytes = args.max_bytes.unwrap_or(MAX_LOG_BYTES);
+                    if max_bytes == 0 || max_bytes > MAX_LOG_BYTES {
+                        return Err(format!("max_bytes must be between 1 and {MAX_LOG_BYTES}"));
+                    }
+                    (
+                        "job_read",
+                        json!({
+                            "id": args.id, "stream": stream,
+                            "cursor": args.cursor.unwrap_or(0), "max_bytes": max_bytes,
+                        }),
+                    )
+                }
+            };
+            let outcome =
+                self.hub
+                    .call_one(&args.peer, &Request::new("term", op, payload), timeout);
+            let failed = !outcome.is_ok();
+            let mut value = outcome.to_json();
+            value["operation"] = json!({"domain": "term", "op": op});
+            return Ok(tool_result(value, failed));
+        }
+        if name == "fleet_job_list" {
+            let args: PeerArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            if args.peer.is_empty() {
+                return Err("peer must not be empty".into());
+            }
+            let timeout = targets(&[args.peer.clone()], args.timeout_ms)?;
+            let outcome = self.hub.call_one(
+                &args.peer,
+                &Request::new("term", "job_list", Value::Null),
+                timeout,
+            );
+            let failed = !outcome.is_ok();
+            let mut value = outcome.to_json();
+            value["operation"] = json!({"domain": "term", "op": "job_list"});
+            return Ok(tool_result(value, failed));
+        }
         let (peers, request, timeout, command) = match name {
             "fleet_snapshot" => {
                 let args: Targets = serde_json::from_value(args).map_err(|e| e.to_string())?;
@@ -304,6 +406,47 @@ fn definitions() -> Vec<Value> {
         tools.push(json!({"name":name,"description":description,
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
     }
+    let peer = json!({"type":"string","minLength":1});
+    let job = json!({"type":"string","minLength":1});
+    tools.push(json!({
+        "name":"fleet_exec_async",
+        "description":"Start an explicitly granted program as a background job on selected devices and return job ids immediately. A submitted job is not a finished command: follow it with fleet_job_status and fleet_job_read. Same program allowlist as fleet_exec.",
+        "inputSchema":{"type":"object","properties":{
+            "peers":peers,"program":json!({"type":"string","minLength":1}),
+            "args":json!({"type":"array","items":{"type":"string"}}),
+            "cwd":json!({"type":"string"}),
+            "timeout_ms":json!({"type":"integer","minimum":100,"maximum":3600000,"default":30000})
+        },"required":["peers","program"],"additionalProperties":false},
+    }));
+    tools.push(json!({
+        "name":"fleet_job_status",
+        "description":"Report one job's state on one device: running/exited/timed_out/cancelled/failed, exit code, elapsed time, and each stream's byte window.",
+        "inputSchema":{"type":"object","properties":{"peer":peer,"id":job,"timeout_ms":timeout},
+            "required":["peer","id"],"additionalProperties":false},
+    }));
+    tools.push(json!({
+        "name":"fleet_job_read",
+        "description":"Read a job's output from a byte cursor (not 'the last N lines'). Pass the returned cursor back to get only new bytes. lost_before > 0 means the host dropped output you had not read yet; eof means the job finished and you have reached the end.",
+        "inputSchema":{"type":"object","properties":{
+            "peer":peer,"id":job,
+            "stream":json!({"type":"string","enum":["stdout","stderr"],"default":"stdout"}),
+            "cursor":json!({"type":"integer","minimum":0,"default":0}),
+            "max_bytes":json!({"type":"integer","minimum":1,"maximum":MAX_LOG_BYTES,"default":MAX_LOG_BYTES}),
+            "timeout_ms":timeout
+        },"required":["peer","id"],"additionalProperties":false},
+    }));
+    tools.push(json!({
+        "name":"fleet_job_cancel",
+        "description":"Ask one device to stop a job's process tree. Returns immediately; confirm with fleet_job_status.",
+        "inputSchema":{"type":"object","properties":{"peer":peer,"id":job,"timeout_ms":timeout},
+            "required":["peer","id"],"additionalProperties":false},
+    }));
+    tools.push(json!({
+        "name":"fleet_job_list",
+        "description":"List the jobs one device currently remembers. Jobs live in the host process: after a host restart old ids are gone, which is reported honestly rather than as 'still running'.",
+        "inputSchema":{"type":"object","properties":{"peer":peer,"timeout_ms":timeout},
+            "required":["peer"],"additionalProperties":false},
+    }));
     tools
 }
 
@@ -353,7 +496,77 @@ mod tests {
             .collect();
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["error"]["code"], -32700);
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
+    }
+
+    struct Recorder(Arc<std::sync::Mutex<Vec<Request>>>);
+    impl FleetLink for Recorder {
+        fn call(&self, request: &Request, _: Duration) -> Result<Response, CallError> {
+            self.0.lock().unwrap().push(request.clone());
+            Ok(Response::success(json!({
+                "id": "job-1", "state": "running", "text": "", "cursor": 3,
+                "lost_before": 0, "end": 3, "eof": false,
+            })))
+        }
+    }
+
+    #[test]
+    fn async_exec_returns_job_ids_and_job_read_forwards_the_cursor() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hub = FleetHub::default();
+        hub.add_peer("laptop", Arc::new(Recorder(Arc::clone(&seen))));
+        let agent = Agent::new(hub);
+
+        let started = agent
+            .call(
+                "fleet_exec_async",
+                json!({"peers":["laptop"],"program":"collector","timeout_ms":120000}),
+            )
+            .unwrap();
+        assert_eq!(started["isError"], false);
+
+        let read = agent
+            .call(
+                "fleet_job_read",
+                json!({"peer":"laptop","id":"job-1","cursor":7}),
+            )
+            .unwrap();
+        assert_eq!(read["isError"], false);
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            (requests[0].domain.as_str(), requests[0].op.as_str()),
+            ("term", "submit")
+        );
+        assert_eq!(requests[0].args["timeout_ms"], 120000);
+        assert_eq!(requests[1].op, "job_read");
+        assert_eq!(requests[1].args["cursor"], 7);
+        assert_eq!(requests[1].args["stream"], "stdout");
+    }
+
+    #[test]
+    fn job_read_rejects_bad_arguments_before_contacting_a_peer() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hub = FleetHub::default();
+        hub.add_peer("laptop", Arc::new(Recorder(Arc::clone(&seen))));
+        let agent = Agent::new(hub);
+        assert!(agent
+            .call(
+                "fleet_job_read",
+                json!({"peer":"laptop","id":"j","stream":"both"})
+            )
+            .is_err());
+        assert!(agent
+            .call(
+                "fleet_job_read",
+                json!({"peer":"laptop","id":"","cursor":0})
+            )
+            .is_err());
+        assert!(agent
+            .call("fleet_job_status", json!({"peer":"","id":"j"}))
+            .is_err());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

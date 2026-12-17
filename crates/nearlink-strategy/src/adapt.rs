@@ -972,6 +972,7 @@ impl Journal {
 
     /// Appends one entry, creating the directory if needed.
     fn append(&mut self, entry: &JournalEntry) -> std::io::Result<()> {
+        let _lock = crate::privacy::lock_strategy(self.path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
         use std::io::Write;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;

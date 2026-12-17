@@ -22,6 +22,8 @@
 //! the read would block a chatty child on a full pipe and turn "output was too long" into "the
 //! command hung".
 
+#[path = "jobs.rs"]
+mod jobs;
 #[path = "process_tree.rs"]
 mod process_tree;
 use process_tree::ProcessTree;
@@ -33,6 +35,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Hard ceiling on a single execution, regardless of what the request asks for.
@@ -42,6 +45,14 @@ pub const MAX_EXEC_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 pub struct TermBackend {
     config: TermConfig,
     cwd_roots: Vec<PathBuf>,
+    jobs: Mutex<jobs::JobTable>,
+}
+
+impl Drop for TermBackend {
+    fn drop(&mut self) {
+        // Dropping the executor should not leave children running behind it.
+        self.jobs.lock().unwrap().cancel_all();
+    }
 }
 
 impl TermBackend {
@@ -53,7 +64,12 @@ impl TermBackend {
                 .map_err(|e| format!("term cwd root {} is unusable: {e}", root.display()))?;
             cwd_roots.push(canonical);
         }
-        Ok(Self { config, cwd_roots })
+        let jobs = jobs::JobTable::new(config.max_jobs);
+        Ok(Self {
+            config,
+            cwd_roots,
+            jobs: Mutex::new(jobs),
+        })
     }
 
     fn allowed(&self, program: &str) -> bool {
@@ -100,7 +116,16 @@ impl TermBackend {
         Ok(Some(canonical))
     }
 
-    fn exec(&self, args: &Value) -> Result<Value, RemoteError> {
+    /// Validates `program`/`args`/`cwd`/`timeout_ms` and builds the process command.
+    ///
+    /// `exec` and `submit` share this so a submitted job can never reach a program or a
+    /// directory an `exec` would have refused.
+    fn prepare(
+        &self,
+        args: &Value,
+        default_ms: u64,
+        max_ms: u64,
+    ) -> Result<(Command, u64), RemoteError> {
         let program = args.get("program").and_then(Value::as_str).ok_or_else(|| {
             RemoteError::new(code::BAD_ARGS, "expected {\"program\": \"<name>\"}")
         })?;
@@ -126,8 +151,8 @@ impl TermBackend {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(Value::as_u64)
-            .unwrap_or(self.config.default_timeout_ms)
-            .clamp(1, MAX_EXEC_TIMEOUT_MS);
+            .unwrap_or(default_ms)
+            .clamp(1, max_ms);
 
         let mut command = Command::new(program);
         command
@@ -138,6 +163,13 @@ impl TermBackend {
         if let Some(cwd) = &cwd {
             command.current_dir(cwd);
         }
+        Ok((command, timeout_ms))
+    }
+
+    fn exec(&self, args: &Value) -> Result<Value, RemoteError> {
+        let (mut command, timeout_ms) =
+            self.prepare(args, self.config.default_timeout_ms, MAX_EXEC_TIMEOUT_MS)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         let mut tree = ProcessTree::prepare(&mut command)
             .map_err(|e| RemoteError::new(code::IO, format!("command isolation: {e}")))?;
         let mut child = command
@@ -207,6 +239,82 @@ impl TermBackend {
             "stderr_truncated": stderr_total > stderr_bytes.len() as u64,
         }))
     }
+
+    /// Starts a job and returns immediately. The response tells the caller how to follow it.
+    fn submit(&self, args: &Value) -> Result<Value, RemoteError> {
+        let max = self.config.max_job_runtime_ms.min(jobs::MAX_JOB_RUNTIME_MS);
+        let (mut command, runtime_ms) =
+            self.prepare(args, self.config.default_job_timeout_ms, max)?;
+        let program = command.get_program().to_string_lossy().into_owned();
+        let mut tree = ProcessTree::prepare(&mut command)
+            .map_err(|e| RemoteError::new(code::IO, format!("command isolation: {e}")))?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| RemoteError::new(code::IO, format!("could not start {program:?}: {e}")))?;
+        if let Err(error) = tree.attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RemoteError::new(
+                code::IO,
+                format!("command isolation: {error}"),
+            ));
+        }
+        let id = self.jobs.lock().unwrap().spawn(
+            runtime_ms,
+            self.config.max_output_bytes,
+            tree,
+            child,
+        )?;
+        Ok(json!({
+            "id": id,
+            "program": program,
+            "state": "running",
+            "timeout_ms": runtime_ms,
+            "how_to_observe": {
+                "op": "job_read",
+                "args": {"id": id, "stream": "stdout", "cursor": 0},
+            },
+        }))
+    }
+
+    fn job_status(&self, args: &Value) -> Result<Value, RemoteError> {
+        let id = job_id(args)?;
+        Ok(self.jobs.lock().unwrap().get(id)?.status())
+    }
+
+    fn job_read(&self, args: &Value) -> Result<Value, RemoteError> {
+        let id = job_id(args)?;
+        let stream = args
+            .get("stream")
+            .and_then(Value::as_str)
+            .unwrap_or("stdout");
+        let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+        let max = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(jobs::MAX_READ_BYTES as u64)
+            .clamp(1, jobs::MAX_READ_BYTES as u64) as usize;
+        let job = self.jobs.lock().unwrap().get(id)?;
+        job.read(stream, cursor, max)
+    }
+
+    fn job_cancel(&self, args: &Value) -> Result<Value, RemoteError> {
+        let id = job_id(args)?;
+        let job = self.jobs.lock().unwrap().get(id)?;
+        job.request_cancel();
+        Ok(json!({"id": id, "cancel_requested": true}))
+    }
+
+    fn job_list(&self) -> Value {
+        self.jobs.lock().unwrap().list_json()
+    }
+}
+
+fn job_id(args: &Value) -> Result<&str, RemoteError> {
+    args.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RemoteError::new(code::BAD_ARGS, "expected {\"id\": \"<job id>\"}"))
 }
 
 /// Reads a pipe to the end, keeping at most `cap` bytes and counting the rest.
@@ -235,7 +343,23 @@ impl crate::backend::Backend for TermBackend {
     fn handle(&self, op: &str, args: &Value) -> Result<Value, RemoteError> {
         match op {
             "exec" => self.exec(args),
-            other => Err(unsupported_op("term", other, &["exec"])),
+            "submit" => self.submit(args),
+            "job_status" => self.job_status(args),
+            "job_read" => self.job_read(args),
+            "job_cancel" => self.job_cancel(args),
+            "job_list" => Ok(self.job_list()),
+            other => Err(unsupported_op(
+                "term",
+                other,
+                &[
+                    "exec",
+                    "submit",
+                    "job_status",
+                    "job_read",
+                    "job_cancel",
+                    "job_list",
+                ],
+            )),
         }
     }
 }
@@ -252,6 +376,7 @@ mod tests {
             cwd_roots: Vec::new(),
             default_timeout_ms: 5_000,
             max_output_bytes,
+            ..TermConfig::default()
         })
         .unwrap()
     }
@@ -381,5 +506,151 @@ mod tests {
         let (kept, total) = drain_capped(std::io::Cursor::new(vec![b'y'; 17]), 0);
         assert!(kept.is_empty());
         assert_eq!(total, 17);
+    }
+
+    fn wait_finished(backend: &TermBackend, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = backend.handle("job_status", &json!({"id": id})).unwrap();
+            if status["state"] != "running" {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "job did not finish: {status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn submit(backend: &TermBackend, program: &str, argv: Vec<String>, extra: Value) -> String {
+        let mut args = json!({"program": program, "args": argv});
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                args[key.as_str()] = value.clone();
+            }
+        }
+        backend.handle("submit", &args).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_job_runs_to_completion_and_output_is_read_from_a_cursor() {
+        let (program, argv) = echo();
+        let backend = backend(vec![program.to_string()], 4096);
+        let id = submit(&backend, program, argv, json!({}));
+
+        let status = wait_finished(&backend, &id);
+        assert_eq!(status["state"], "exited");
+        assert_eq!(status["exit_code"], 0);
+
+        let first = backend
+            .handle(
+                "job_read",
+                &json!({"id": id, "stream": "stdout", "cursor": 0}),
+            )
+            .unwrap();
+        assert!(first["text"].as_str().unwrap().contains("hello"));
+        assert_eq!(first["lost_before"], 0);
+        assert_eq!(first["eof"], true);
+        let cursor = first["cursor"].as_u64().unwrap();
+
+        // Reading again from the returned cursor yields nothing and repeats nothing.
+        let again = backend
+            .handle("job_read", &json!({"id": id, "cursor": cursor}))
+            .unwrap();
+        assert_eq!(again["text"], "");
+        assert_eq!(again["lost_before"], 0);
+        assert_eq!(again["cursor"], cursor);
+    }
+
+    #[test]
+    fn cancelling_a_job_stops_it_and_reports_why() {
+        #[cfg(windows)]
+        let (program, argv) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 20".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, argv) = ("/bin/sleep", vec!["20".to_string()]);
+
+        let backend = backend(vec![program.to_string()], 4096);
+        let id = submit(&backend, program, argv, json!({"timeout_ms": 60_000}));
+        backend.handle("job_cancel", &json!({"id": id})).unwrap();
+        let started = Instant::now();
+        let status = wait_finished(&backend, &id);
+        assert_eq!(status["state"], "cancelled");
+        assert_eq!(status["cancelled"], true);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_job_is_stopped_at_its_deadline() {
+        #[cfg(windows)]
+        let (program, argv) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 20".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, argv) = ("/bin/sleep", vec!["20".to_string()]);
+
+        let backend = backend(vec![program.to_string()], 4096);
+        let id = submit(&backend, program, argv, json!({"timeout_ms": 300}));
+        let status = wait_finished(&backend, &id);
+        assert_eq!(status["state"], "timed_out");
+        assert_eq!(status["timed_out"], true);
+    }
+
+    #[test]
+    fn submit_obeys_the_same_allowlist_as_exec() {
+        let backend = backend(vec!["something-else".to_string()], 1024);
+        let error = backend
+            .handle("submit", &json!({"program": "cmd.exe", "args": []}))
+            .unwrap_err();
+        assert_eq!(error.code, code::FORBIDDEN);
+    }
+
+    #[test]
+    fn an_unknown_job_id_is_not_found_not_a_hang() {
+        let backend = backend(Vec::new(), 1024);
+        let error = backend
+            .handle("job_status", &json!({"id": "no-such-job"}))
+            .unwrap_err();
+        assert_eq!(error.code, code::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_full_table_refuses_instead_of_silently_queueing() {
+        #[cfg(windows)]
+        let (program, argv) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 20".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, argv) = ("/bin/sleep", vec!["20".to_string()]);
+
+        let small = TermBackend::new(TermConfig {
+            allow_programs: vec![program.to_string()],
+            max_jobs: 1,
+            ..TermConfig::default()
+        })
+        .unwrap();
+        let first = submit(&small, program, argv.clone(), json!({"timeout_ms": 60_000}));
+        let error = small
+            .handle("submit", &json!({"program": program, "args": argv}))
+            .unwrap_err();
+        assert_eq!(error.code, code::RESOURCE_EXHAUSTED);
+        small.handle("job_cancel", &json!({"id": first})).unwrap();
     }
 }

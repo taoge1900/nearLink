@@ -61,11 +61,12 @@ fn main() {
             println!(
                 "NearLink would like permission to make one specific change to this machine's\n\
                  network settings when it diagnoses a problem you have asked it to fix.\n\n\
-                 Scope: add a firewall rule, enable the UPnP client, or restart the network\n\
-                 service. All work happens on this machine. Nothing is sent anywhere. You can\n\
+                 Available scopes include local network actions, editing connection strategy,\n\
+                 and making a diagnostic connection to a selected peer. You can\n\
                  revoke this at any time with `nearlink-mcp revoke`.\n"
             );
-            println!("Which actions do you authorize? (all / none / comma-separated list)");
+            let scopes: Vec<_> = auth::PRIVILEGED_ACTIONS.iter().chain(auth::HTTP_SCOPES).copied().collect();
+            println!("Which actions do you authorize? all / none / a comma-separated list of {}", scopes.join(", "));
             let mut input = String::new();
             if std::io::stdin().read_line(&mut input).is_err() {
                 eprintln!("nearlink-mcp: could not read your answer; nothing was authorized.");
@@ -73,12 +74,12 @@ fn main() {
             }
             let answer = input.trim().to_ascii_lowercase();
             let granted: Vec<&str> = match answer.as_str() {
-                "all" | "yes" | "y" => auth::PRIVILEGED_ACTIONS.to_vec(),
+                "all" | "yes" | "y" => scopes.clone(),
                 "none" | "no" | "n" | "" => vec![],
                 other => other
                     .split(',')
                     .map(str::trim)
-                    .filter(|a| auth::PRIVILEGED_ACTIONS.contains(a))
+                    .filter(|a| scopes.contains(a))
                     .collect(),
             };
             match auth::Authorization::grant(&granted) {

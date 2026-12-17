@@ -142,6 +142,8 @@ pub enum Kind {
     Ping = 6,
     /// Keep-alive reply.
     Pong = 7,
+    /// Authenticated return-routability exchange for an established session.
+    PathCheck = 8,
 }
 
 impl Kind {
@@ -154,6 +156,7 @@ impl Kind {
             5 => Self::Data,
             6 => Self::Ping,
             7 => Self::Pong,
+            8 => Self::PathCheck,
             _ => return None,
         })
     }
@@ -162,6 +165,17 @@ impl Kind {
 /// A decoded message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
+    /// Fixed-size encrypted challenge or echo. Direction and message type are authenticated.
+    PathCheck {
+        /// Established session whose directional keys protect the exchange.
+        session: SessionId,
+        /// True for an authenticated echo of a received challenge.
+        response: bool,
+        /// Unique per direction in the path-control nonce domain.
+        counter: u64,
+        /// Encrypted 128-bit challenge followed by its authentication tag.
+        sealed: [u8; 32],
+    },
     /// Punch probe: announces which session the sender believes it is in.
     Punch {
         /// Random id of the session being attempted.
@@ -261,7 +275,8 @@ impl Message {
     /// The session this message belongs to.
     pub fn session(&self) -> SessionId {
         match self {
-            Self::Punch { session }
+            Self::PathCheck { session, .. }
+            | Self::Punch { session }
             | Self::PunchAck { session }
             | Self::Hello { session, .. }
             | Self::HelloAck { session, .. }
@@ -276,6 +291,13 @@ impl Message {
         let mut out = Vec::with_capacity(64);
         out.push(WIRE_VERSION);
         match self {
+            Self::PathCheck { session, response, counter, sealed } => {
+                out.push(Kind::PathCheck as u8);
+                out.extend_from_slice(&session.0);
+                out.push(u8::from(*response));
+                out.extend_from_slice(&counter.to_be_bytes());
+                out.extend_from_slice(sealed);
+            }
             Self::Punch { session } => {
                 out.push(Kind::Punch as u8);
                 out.extend_from_slice(&session.0);
@@ -349,6 +371,14 @@ impl Message {
         }
 
         Ok(match kind {
+            Kind::PathCheck => {
+                if body.len() != SESSION_ID_LEN + 41 || body[SESSION_ID_LEN] > 1 {
+                    return Err(DecodeError::LengthMismatch);
+                }
+                Self::PathCheck { session: session(body)?, response: body[SESSION_ID_LEN] == 1,
+                    counter: u64::from_be_bytes(take(body, SESSION_ID_LEN + 1)?),
+                    sealed: take(body, SESSION_ID_LEN + 9)? }
+            }
             Kind::Punch => Self::Punch { session: session(body)? },
             Kind::PunchAck => Self::PunchAck { session: session(body)? },
             Kind::Hello => Self::Hello {

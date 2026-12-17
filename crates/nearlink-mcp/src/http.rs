@@ -12,10 +12,13 @@ use crate::auth;
 use crate::diagnosis::{self, WindowsSource};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 
 /// Maximum accepted request body. Actions carry small JSON objects; anything larger is a mistake
 /// or an attack, and either way is not something to buffer.
 const MAX_BODY: usize = 64 * 1024;
+const MAX_HEADERS: u64 = 16 * 1024;
+const MAX_REQUESTS: usize = 8;
 
 /// Serves the API until the process is stopped. Blocks.
 pub fn serve(port: u16) -> std::io::Result<()> {
@@ -55,20 +58,34 @@ pub fn bind_local(first: u16, attempts: u16) -> std::io::Result<(TcpListener, u1
 pub fn serve_on(listener: TcpListener) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let port = addr.port();
+    let active = Arc::new(AtomicUsize::new(0));
     eprintln!("nearlink-mcp: listening on http://{addr} (loopback only)");
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
-                std::thread::spawn(move || {
+            Ok(mut stream) => {
+                stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+                if active.load(Ordering::Acquire) >= MAX_REQUESTS {
+                    let _ = respond(&mut stream, 429, "text/plain", "busy");
+                    continue;
+                }
+                let slot = ActiveRequest(active.clone());
+                active.fetch_add(1, Ordering::AcqRel);
+                std::thread::Builder::new().spawn(move || {
+                    let _slot = slot;
                     if let Err(e) = handle(stream, port) {
                         eprintln!("nearlink-mcp: request failed: {e}");
                     }
-                });
+                })?;
             }
             Err(e) => eprintln!("nearlink-mcp: accept failed: {e}"),
         }
     }
     Ok(())
+}
+
+struct ActiveRequest(Arc<AtomicUsize>);
+impl Drop for ActiveRequest {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
 }
 
 struct Request {
@@ -90,6 +107,18 @@ fn handle(mut stream: TcpStream, port: u16) -> std::io::Result<()> {
     // browser request must not be cross-site. See task 23 P0-1.
     if let Err(reason) = local_only(&req.headers, port) {
         return respond(&mut stream, 403, "text/plain", &reason);
+    }
+    let scope = match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/v1/strategy" | "/api/v1/strategy/rollback") => Some("write_strategy"),
+        ("POST", "/api/v1/try-connect") => Some("try_connect"),
+        _ => None,
+    };
+    if let Some(scope) = scope {
+        let bearer = req.headers.iter().find(|(name, _)| name == "authorization")
+            .and_then(|(_, value)| value.strip_prefix("Bearer "));
+        if !auth::check(scope, bearer) {
+            return respond(&mut stream, 403, "text/plain", "this operation requires user authorization");
+        }
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -182,7 +211,9 @@ fn handle_strategy_rollback(stream: &mut TcpStream, body: &str) -> std::io::Resu
 }
 
 fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut input = BufReader::new(DeadlineReader(stream, deadline));
+    let mut reader = (&mut input).take(MAX_HEADERS);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -194,34 +225,41 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         return Ok(None);
     }
 
-    let mut content_length = 0usize;
+    let mut content_length = None;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+        if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+            return Ok(None);
         }
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
         }
+        if headers.len() >= 64 { return Ok(None); }
         if let Some((name, value)) = trimmed.split_once(':') {
             let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().unwrap_or(0);
+            let name = name.to_ascii_lowercase();
+            if name.trim() != name || name == "transfer-encoding" ||
+                headers.iter().any(|(existing, _)| existing == &name &&
+                    matches!(name.as_str(), "host" | "origin" | "authorization" | "content-length" | "sec-fetch-site")) {
+                return Ok(None);
             }
-            headers.push((name.trim().to_ascii_lowercase(), value.to_string()));
-        }
+            if name.eq_ignore_ascii_case("content-length") {
+                let Ok(length) = value.parse::<usize>() else { return Ok(None) };
+                if length > MAX_BODY { return Ok(None); }
+                content_length = Some(length);
+            }
+            headers.push((name, value.to_string()));
+        } else { return Ok(None); }
     }
 
     let mut body = String::new();
-    if content_length > 0 {
-        if content_length > MAX_BODY {
-            return Ok(None);
-        }
+    if let Some(content_length) = content_length {
         let mut buf = vec![0u8; content_length];
-        reader.read_exact(&mut buf)?;
-        body = String::from_utf8_lossy(&buf).into_owned();
+        input.read_exact(&mut buf)?;
+        let Ok(text) = String::from_utf8(buf) else { return Ok(None) };
+        body = text;
     }
 
     Ok(Some(Request {
@@ -230,6 +268,17 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
         body,
         headers,
     }))
+}
+
+struct DeadlineReader<'a>(&'a TcpStream, Instant);
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
 }
 
 /// Accept only requests addressed to this loopback port, from a non-cross-site context.
@@ -318,7 +367,7 @@ fn handle_try_connect(stream: &mut TcpStream, body: &str) -> std::io::Result<()>
         }
     };
     let peer = parsed.get("peer").and_then(|v| v.as_str()).unwrap_or_default();
-    if peer.is_empty() {
+    if peer.is_empty() || peer.len() > 128 || peer.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return respond(stream, 400, "text/plain", "missing field: peer");
     }
     let Some(addrs) = parsed.get("addrs").and_then(|v| v.as_array()) else {
@@ -329,13 +378,17 @@ fn handle_try_connect(stream: &mut TcpStream, body: &str) -> std::io::Result<()>
             "missing field: addrs (an array of host:port candidates)",
         );
     };
+    if addrs.is_empty() || addrs.len() > 4 {
+        return respond(stream, 400, "text/plain", "expected one to four direct peer candidates");
+    }
     let mut candidates = Vec::with_capacity(addrs.len());
     for addr in addrs {
         let Some(text) = addr.as_str() else {
             return respond(stream, 400, "text/plain", "addrs must be strings");
         };
         match text.parse::<std::net::SocketAddr>() {
-            Ok(addr) => candidates.push(addr),
+            Ok(addr) if peer_endpoint(addr) => candidates.push(addr),
+            Ok(_) => return respond(stream, 400, "text/plain", "expected a unicast peer application endpoint"),
             Err(error) => {
                 return respond(
                     stream,
@@ -361,6 +414,21 @@ fn handle_try_connect(stream: &mut TcpStream, body: &str) -> std::io::Result<()>
             });
             respond_json(stream, 429, &body)
         }
+    }
+}
+
+fn peer_endpoint(addr: std::net::SocketAddr) -> bool {
+    use std::net::IpAddr;
+    if addr.port() < 1024 { return false; }
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] != 0 && v4.octets()[0] < 224 &&
+            !v4.is_loopback() && !v4.is_link_local(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast() &&
+            v6.segments()[0] & 0xffc0 != 0xfe80 && v6.to_ipv4().is_none(),
     }
 }
 
@@ -552,7 +620,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn try_connect_rejects_a_request_without_candidates() {
+    fn try_connect_requires_a_user_grant_before_handling_candidates() {
         let (listener, port) = bind_local(0, 1).expect("ephemeral port");
         std::thread::spawn(move || serve_on(listener));
         let body = "{\"peer\":\"some-peer\"}";
@@ -567,8 +635,18 @@ mod serve_tests {
         stream.write_all(request.as_bytes()).expect("write");
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read");
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("missing field: addrs"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(response.contains("authorization"), "{response}");
+    }
+
+    #[test]
+    fn diagnostic_targets_are_bounded_to_peer_endpoints() {
+        for endpoint in ["127.0.0.1:9876", "[::ffff:127.0.0.1]:9876", "169.254.1.1:21118",
+                         "[fe80::1]:21118", "224.0.0.1:21118", "192.168.1.10:53"] {
+            assert!(!super::peer_endpoint(endpoint.parse().unwrap()), "{endpoint}");
+        }
+        assert!(super::peer_endpoint("192.0.2.20:21118".parse().unwrap()));
+        assert!(super::peer_endpoint("[2001:db8::2]:41555".parse().unwrap()));
     }
 
     #[test]

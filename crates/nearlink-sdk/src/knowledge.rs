@@ -356,6 +356,11 @@ impl KnowledgeUnit {
     ///
     /// Returns the path, so the caller can tell the user where to look.
     pub fn write_local(&self, root: &Path, peer_id: &str) -> Result<PathBuf, KnowledgeError> {
+        let _lock = nearlink_strategy::privacy::lock_strategy(&root.join("strategy"))
+            .map_err(|e| KnowledgeError::Io(e.to_string()))?;
+        if nearlink_strategy::privacy::private_at(root) {
+            return Err(KnowledgeError::Io("local knowledge collection is disabled".into()));
+        }
         let dir = root.join("knowledge");
         std::fs::create_dir_all(&dir).map_err(|e| KnowledgeError::Io(e.to_string()))?;
         let peer_hash = nearlink_engine::content_digest(peer_id.as_bytes());
@@ -434,7 +439,7 @@ impl KnowledgeUploader {
     /// around it — the switch, the endpoint's presence, the payload's shape — so that the day the
     /// service exists, the change is one constant and one HTTP call rather than a redesign.
     pub fn upload(&self, unit: &KnowledgeUnit) -> UploadOutcome {
-        if !self.enabled {
+        if !self.enabled || nearlink_strategy::privacy::private_mode() {
             return UploadOutcome::DisabledByUser;
         }
         let Some(endpoint) = &self.endpoint else {

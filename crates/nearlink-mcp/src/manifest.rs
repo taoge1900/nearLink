@@ -46,6 +46,8 @@ A NOTE ON HONESTY
   make a change look effective is the one thing that would make me worse than useless.
 
 TRYING A CHANGE
+  For a diagnostic dial send an Authorization: Bearer header with the try_connect scope.
+  Changing or rolling back a strategy requires the write_strategy scope in the same header.
   POST /api/v1/try-connect runs one real dial and answers structurally: ok, path, error_code,
   elapsed_ms, blocker. One dial at a time, and a short cooldown between dials — a diagnosis tool
   must never become a packet flood against a peer. Use it after writing a strategy adaptation to
@@ -114,6 +116,7 @@ pub fn manifest_json(port: u16) -> serde_json::Value {
             "add_firewall_rule", "enable_upnp_client", "restart_network_service"
         ],
         "privileged_actions_implemented": ["add_firewall_rule"],
+        "http_bearer_scopes": crate::auth::HTTP_SCOPES,
         "privileged_actions_note": "add_firewall_rule adds one inbound TCP allow rule and needs \
                                     administrator rights; the other two are v0.1 placeholders \
                                     that answer performed:false and change nothing.",

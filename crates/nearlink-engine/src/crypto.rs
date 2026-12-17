@@ -177,16 +177,26 @@ impl EphemeralKey {
     /// low-order point yields an all-zero shared secret, and a peer who can force that value can
     /// make every session key identical — turning a per-session key into a global one.
     pub fn diffie_hellman(&self, their_public: &[u8; PUBLIC_KEY_LEN]) -> Option<SharedSecret> {
+        // Both endpoints see the same authenticated ephemeral pair in opposite order.
+        // Equal public keys cannot assign two distinct sender prefixes.
+        let local_first = match self.public.cmp(their_public) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => return None,
+        };
         let bytes = (MontgomeryPoint(*their_public) * self.secret).to_bytes();
         if bytes == [0u8; 32] {
             return None;
         }
-        Some(SharedSecret(bytes))
+        Some(SharedSecret { bytes, local_first })
     }
 }
 
 /// An X25519 shared secret. Deliberately not `Debug`-printable: it is key material.
-pub struct SharedSecret([u8; 32]);
+pub struct SharedSecret {
+    bytes: [u8; 32],
+    local_first: bool,
+}
 
 impl SharedSecret {
     /// Derives the session key.
@@ -199,36 +209,52 @@ impl SharedSecret {
     /// environment's offline crate cache does not have one. This achieves the property that
     /// matters here without pretending to be HKDF.
     pub fn derive_session_key(&self, session: &SessionId) -> SessionKey {
-        let mut key = self.0;
+        let mut key = self.bytes;
         for (i, b) in session.0.iter().enumerate() {
             key[i] ^= *b;
         }
         key[31] ^= 0xA5; // domain separation from any other use of this secret
-        SessionKey(key)
+        // Prefix zero belongs to earlier peers. Either new sender uses a nonzero
+        // prefix even in a mixed-version session.
+        let (send_prefix, peer_prefix) = if self.local_first { (1, 2) } else { (2, 1) };
+        SessionKey { cipher: Box::new(Aes256Gcm::new((&key).into())), send_prefix, peer_prefix }
     }
 }
 
 /// The AES-256-GCM key for one session.
-pub struct SessionKey([u8; 32]);
+pub struct SessionKey {
+    cipher: Box<Aes256Gcm>,
+    send_prefix: u8,
+    peer_prefix: u8,
+}
 
 impl SessionKey {
+    pub(crate) fn seal_path(&self, counter: u64, response: bool, token: &[u8; 16]) -> Result<[u8; 32], CryptoError> {
+        let nonce = Self::nonce_for(self.send_prefix + 2, counter);
+        self.cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: token, aad: &[8, u8::from(response)] })
+            .map_err(|_| CryptoError::Seal)?.try_into().map_err(|_| CryptoError::Seal)
+    }
+
+    pub(crate) fn open_path(&self, counter: u64, response: bool, sealed: &[u8; 32]) -> Result<[u8; 16], CryptoError> {
+        let nonce = Self::nonce_for(self.peer_prefix + 2, counter);
+        self.cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: sealed, aad: &[8, u8::from(response)] })
+            .map_err(|_| CryptoError::Open)?.try_into().map_err(|_| CryptoError::Open)
+    }
+
     /// Encrypts `plaintext`, returning the counter and nonce that must travel with the ciphertext.
     ///
-    /// The nonce comes from a monotonic counter, never from randomness: AES-GCM fails
-    /// catastrophically on nonce reuse (it leaks the XOR of the plaintexts and, worse, the
-    /// authentication key). A counter makes reuse impossible within a session by construction,
-    /// whereas a random nonce is only safe because collisions are improbable.
+    /// The two senders use disjoint four-byte prefixes and a per-direction counter.
+    /// Callers must use each counter at most once when sending with this key.
     pub fn seal(
         &self,
         counter: u64,
         plaintext: &[u8],
     ) -> Result<(u64, [u8; 12], Vec<u8>), CryptoError> {
-        let cipher = Aes256Gcm::new_from_slice(&self.0).map_err(|_| CryptoError::Init)?;
-        let nonce_bytes = self.nonce_for(counter);
+        let nonce_bytes = Self::nonce_for(self.send_prefix, counter);
         // The counter travels as associated data: it is authenticated even though it is also
         // visible, so a reordering attacker cannot relabel a message without detection.
         let aad = counter.to_be_bytes();
-        let ciphertext = cipher
+        let ciphertext = self.cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext, aad: &aad })
             .map_err(|_| CryptoError::Seal)?;
         Ok((counter, nonce_bytes, ciphertext))
@@ -241,15 +267,30 @@ impl SessionKey {
         nonce: &[u8; 12],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let cipher = Aes256Gcm::new_from_slice(&self.0).map_err(|_| CryptoError::Init)?;
         let aad = counter.to_be_bytes();
-        cipher
+        self.cipher
             .decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad: &aad })
             .map_err(|_| CryptoError::Open)
     }
 
-    fn nonce_for(&self, counter: u64) -> [u8; 12] {
+    /// The link accepts the other sender's prefix or the original zero-prefix format.
+    pub(crate) fn open_from_peer(
+        &self,
+        counter: u64,
+        nonce: &[u8; 12],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        if *nonce != Self::nonce_for(self.peer_prefix, counter)
+            && *nonce != Self::nonce_for(0, counter)
+        {
+            return Err(CryptoError::Open);
+        }
+        self.open(counter, nonce, ciphertext)
+    }
+
+    fn nonce_for(prefix: u8, counter: u64) -> [u8; 12] {
         let mut nonce = [0u8; 12];
+        nonce[3] = prefix;
         nonce[4..].copy_from_slice(&counter.to_be_bytes());
         nonce
     }
@@ -367,13 +408,38 @@ mod tests {
     }
 
     #[test]
-    fn nonces_never_repeat_within_a_session() {
-        let key = SharedSecret([9u8; 32]).derive_session_key(&SessionId([5u8; 16]));
+    fn nonces_never_repeat_across_either_direction_of_a_session() {
+        let (a, b) = agreed_key(&EphemeralKey::generate(), &EphemeralKey::generate(), &SessionId::random());
         let mut seen = std::collections::HashSet::new();
         for counter in 0..1000u64 {
-            let (_, nonce, _) = key.seal(counter, b"x").unwrap();
-            assert!(seen.insert(nonce), "nonce reused at counter {counter}");
+            for (tx, rx) in [(&a, &b), (&b, &a)] {
+                let (_, nonce, packet) = tx.seal(counter, b"sample").unwrap();
+                assert_ne!(&nonce[..4], &[0; 4]);
+                assert!(seen.insert(nonce));
+                assert_eq!(rx.open_from_peer(counter, &nonce, &packet).unwrap(), b"sample");
+            }
         }
+    }
+
+    #[test]
+    fn directional_and_legacy_peers_can_exchange_authenticated_data() {
+        let (a, b) = agreed_key(&EphemeralKey::generate(), &EphemeralKey::generate(), &SessionId::random());
+        let counter = 42u64;
+        let (_, nonce, packet) = a.seal(counter, b"new sender").unwrap();
+        // The legacy decoder uses the transmitted nonce and the counter as its AAD.
+        assert_eq!(b.open(counter, &nonce, &packet).unwrap(), b"new sender");
+
+        let legacy_nonce = SessionKey::nonce_for(0, counter);
+        let packet = b.cipher.encrypt(Nonce::from_slice(&legacy_nonce),
+            Payload { msg: b"legacy sender", aad: &counter.to_be_bytes() }).unwrap();
+        assert_eq!(a.open_from_peer(counter, &legacy_nonce, &packet).unwrap(), b"legacy sender");
+        assert!(a.open_from_peer(counter + 1, &legacy_nonce, &packet).is_err());
+    }
+
+    #[test]
+    fn equal_ephemeral_keys_cannot_establish_a_directional_session() {
+        let key = EphemeralKey::generate();
+        assert!(key.diffie_hellman(&key.public_key()).is_none());
     }
 
     #[test]

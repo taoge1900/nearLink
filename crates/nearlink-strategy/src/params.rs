@@ -127,9 +127,7 @@ pub struct StrategyParams {
 impl StrategyParams {
     /// The keys this build actually reads.
     ///
-    /// Two of twelve, stated rather than implied. The rest are declared and validated so that a
-    /// patch naming them fails loudly; they become live as each call site is threaded. A parameter
-    /// that is accepted and ignored is the failure mode this list exists to prevent.
+    /// Registration and pending lookup TTLs belong to the signalling server.
     pub const WIRED: &'static [&'static str] = &[
         "punch_interval_ms",
         "failures_before_disable",
@@ -139,6 +137,7 @@ impl StrategyParams {
         "probe_interval_ms",
         "service_slice_ms",
         "connect_budget_ms",
+        "direct_timeout_ms",
         "request_timeout_secs",
     ];
 

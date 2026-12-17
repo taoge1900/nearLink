@@ -1626,7 +1626,12 @@ impl Connection {
         // The deployment's budget is a ceiling on the caller's: a caller may always be more
         // impatient than the machine's parameters, never more patient — otherwise an adaptation
         // lowering the budget would change nothing for callers that pass their own.
-        let budget = budget.min(params.connect_budget());
+        let direct_budget = if budget == ConnectOptions::default().direct_timeout {
+            Duration::from_millis(params.direct_timeout_ms)
+        } else {
+            budget
+        };
+        let budget = direct_budget.min(params.connect_budget());
         let session = nearlink_engine::SessionId::random();
         let Some(opened) = nearlink_engine::race_punchers(
             registry,
